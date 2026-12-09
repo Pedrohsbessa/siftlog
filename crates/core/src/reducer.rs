@@ -175,55 +175,60 @@ impl<C: Clock> LogReducer<C> {
             );
         }
 
-        match self
+        let spike_decision = self
             .spike_guard
-            .observe(&event.service, matched.template_id, now_ms)
+            .observe(&event.service, matched.template_id, now_ms);
+
+        if let SpikeDecision::Sampled {
+            trip: Some(trip_info),
+        } = spike_decision
         {
-            SpikeDecision::Drop => {
-                self.stats.dropped_by_spike += 1;
-                return (
-                    EventDecision::DroppedBySpike {
-                        template_id: matched.template_id,
-                    },
-                    flushed,
-                );
-            }
-            SpikeDecision::Sampled { trip } => {
-                if let Some(trip_info) = trip {
-                    self.stats.spike_alerts += 1;
-                    let template = self.render_template(matched.template_id);
-                    notifier.notify(SpikeAlert {
-                        service: event.service.clone(),
-                        template_id: matched.template_id,
-                        template,
-                        severity: event.severity,
-                        count_in_bucket: trip_info.count_in_bucket,
-                        baseline_ewma: trip_info.baseline_ewma,
-                        reason: trip_info.reason,
-                        triggered_at_ms: now_ms,
-                    });
-                }
-                self.stats.passed_through += 1;
-                return (
-                    EventDecision::PassThrough {
-                        template_id: matched.template_id,
-                        reason: PassReason::SpikeSampled,
-                    },
-                    flushed,
-                );
-            }
-            SpikeDecision::Allow => {}
+            self.stats.spike_alerts += 1;
+            let template = self.render_template(matched.template_id);
+            notifier.notify(SpikeAlert {
+                service: event.service.clone(),
+                template_id: matched.template_id,
+                template,
+                severity: event.severity,
+                count_in_bucket: trip_info.count_in_bucket,
+                baseline_ewma: trip_info.baseline_ewma,
+                reason: trip_info.reason,
+                triggered_at_ms: now_ms,
+            });
         }
 
         if event.severity.is_high_signal() {
-            self.stats.passed_through += 1;
-            return (
-                EventDecision::PassThrough {
-                    template_id: matched.template_id,
-                    reason: PassReason::HighSignal,
-                },
-                flushed,
-            );
+            return match spike_decision {
+                SpikeDecision::Allow => {
+                    self.stats.passed_through += 1;
+                    (
+                        EventDecision::PassThrough {
+                            template_id: matched.template_id,
+                            reason: PassReason::HighSignal,
+                        },
+                        flushed,
+                    )
+                }
+                SpikeDecision::Sampled { .. } => {
+                    self.stats.passed_through += 1;
+                    (
+                        EventDecision::PassThrough {
+                            template_id: matched.template_id,
+                            reason: PassReason::SpikeSampled,
+                        },
+                        flushed,
+                    )
+                }
+                SpikeDecision::Drop => {
+                    self.stats.dropped_by_spike += 1;
+                    (
+                        EventDecision::DroppedBySpike {
+                            template_id: matched.template_id,
+                        },
+                        flushed,
+                    )
+                }
+            };
         }
 
         if matched.is_new {
@@ -574,5 +579,47 @@ mod tests {
         assert_eq!(drained.len(), 1);
         assert_eq!(drained[0].service, "svc-a");
         assert_eq!(reducer.active_windows(), 0);
+    }
+
+    #[test]
+    fn keeps_spiking_info_logs_aggregated_without_inflating_pass_through() {
+        let clock = ManualClock::new(10_000);
+        let mut reducer = LogReducer::new(
+            ReducerConfig {
+                window_ms: 60_000,
+                spike: SpikeConfig {
+                    bucket_ms: 10_000,
+                    hard_cap_per_bucket: 5,
+                    alert_cooldown_ms: 60_000,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            clock,
+        )
+        .unwrap();
+        let mut notifier = VecNotifier::default();
+
+        // 100 healthchecks INFO no mesmo bucket (muito acima do hard_cap=5)
+        for i in 0..100 {
+            let ev = make_event(
+                "ingress",
+                Severity::Info,
+                &format!("GET /healthz ok latency={i}ms"),
+                120,
+            );
+            let _ = reducer.process(&ev, &mut notifier);
+        }
+
+        // Apenas a 1ª novidade passou direto; os outros 99 ficam agregados em 1 resumo (sem inflar saída!)
+        assert_eq!(reducer.stats().passed_through, 1);
+        assert_eq!(reducer.stats().aggregated_events, 99);
+        assert_eq!(reducer.stats().dropped_by_spike, 0);
+        // E o alerta de anomalia ainda é emitido respeitando cooldown
+        assert_eq!(notifier.alerts().len(), 1);
+
+        let summaries = reducer.flush_all();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].count, 99);
     }
 }

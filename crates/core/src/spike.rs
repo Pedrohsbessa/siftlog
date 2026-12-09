@@ -19,6 +19,8 @@ pub enum SpikeError {
     InvalidMultiplier(f64),
     #[error("max_tracked_keys deve ser >= 1")]
     InvalidMaxTrackedKeys,
+    #[error("alert_cooldown_ms deve ser >= 0, recebido {0}")]
+    InvalidAlertCooldownMs(i64),
 }
 
 /// Configuração do *Spike Circuit Breaker* por `(service, TemplateId)`.
@@ -38,6 +40,8 @@ pub struct SpikeConfig {
     pub min_spike_count: u64,
     /// Limite rígido de chaves `(service, TemplateId)` monitoradas em memória (anti-OOM).
     pub max_tracked_keys: usize,
+    /// Intervalo mínimo entre alertas consecutivos para a mesma chave (evita *alert storm*).
+    pub alert_cooldown_ms: i64,
 }
 
 impl Default for SpikeConfig {
@@ -50,6 +54,7 @@ impl Default for SpikeConfig {
             spike_multiplier: 6.0,
             min_spike_count: 50,
             max_tracked_keys: 10_000,
+            alert_cooldown_ms: 300_000,
         }
     }
 }
@@ -70,6 +75,9 @@ impl SpikeConfig {
         }
         if self.max_tracked_keys == 0 {
             return Err(SpikeError::InvalidMaxTrackedKeys);
+        }
+        if self.alert_cooldown_ms < 0 {
+            return Err(SpikeError::InvalidAlertCooldownMs(self.alert_cooldown_ms));
         }
         Ok(())
     }
@@ -102,6 +110,7 @@ struct KeyWindowState {
     tripped_in_bucket: bool,
     completed_buckets: u64,
     ewma: f64,
+    last_alert_ms: Option<i64>,
 }
 
 impl KeyWindowState {
@@ -113,6 +122,7 @@ impl KeyWindowState {
             tripped_in_bucket: false,
             completed_buckets: 0,
             ewma: 0.0,
+            last_alert_ms: None,
         }
     }
 
@@ -183,13 +193,20 @@ impl SpikeGuard {
         if let Some(reason) = detect_spike(state, &config) {
             state.tripped_in_bucket = true;
             state.excess_in_bucket = 1;
-            return SpikeDecision::Sampled {
-                trip: Some(SpikeTrip {
+            let should_alert = state
+                .last_alert_ms
+                .is_none_or(|prev| now_ms.saturating_sub(prev) >= config.alert_cooldown_ms);
+            let trip = if should_alert {
+                state.last_alert_ms = Some(now_ms);
+                Some(SpikeTrip {
                     count_in_bucket: state.count_in_bucket,
                     baseline_ewma: state.ewma,
                     reason,
-                }),
+                })
+            } else {
+                None
             };
+            return SpikeDecision::Sampled { trip };
         }
 
         SpikeDecision::Allow
@@ -295,6 +312,14 @@ mod tests {
             .unwrap_err(),
             SpikeError::InvalidMaxTrackedKeys
         );
+        assert_eq!(
+            SpikeGuard::new(SpikeConfig {
+                alert_cooldown_ms: -1,
+                ..Default::default()
+            })
+            .unwrap_err(),
+            SpikeError::InvalidAlertCooldownMs(-1)
+        );
     }
 
     #[test]
@@ -351,6 +376,7 @@ mod tests {
             spike_multiplier: 5.0,
             min_spike_count: 30,
             max_tracked_keys: 100,
+            alert_cooldown_ms: 0,
         })
         .unwrap();
 
@@ -406,5 +432,55 @@ mod tests {
             let _ = guard.observe("svc", TemplateId(i), 1_000);
         }
         assert_eq!(guard.tracked_keys(), 2);
+    }
+
+    #[test]
+    fn suppresses_duplicate_alerts_during_cooldown_while_still_sampling() {
+        let mut guard = SpikeGuard::new(SpikeConfig {
+            bucket_ms: 10_000,
+            hard_cap_per_bucket: 3,
+            alert_cooldown_ms: 60_000,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let id = TemplateId(7);
+        // Bucket 1 (t=10s): 10 eventos -> dispara 1 alerta e descarta excedentes
+        let mut alerts_b1 = 0;
+        let mut drops_b1 = 0;
+        for i in 0..10 {
+            match guard.observe("api", id, 10_000 + i * 10) {
+                SpikeDecision::Sampled { trip: Some(_) } => alerts_b1 += 1,
+                SpikeDecision::Drop => drops_b1 += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(alerts_b1, 1);
+        assert!(drops_b1 > 0);
+
+        // Bucket 2 (t=20s, dentro do cooldown de 60s): ainda amostra/descarta, mas 0 novos alertas
+        let mut alerts_b2 = 0;
+        let mut drops_b2 = 0;
+        for i in 0..10 {
+            match guard.observe("api", id, 20_000 + i * 10) {
+                SpikeDecision::Sampled { trip: Some(_) } => alerts_b2 += 1,
+                SpikeDecision::Drop => drops_b2 += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(alerts_b2, 0);
+        assert!(drops_b2 > 0);
+
+        // Bucket 8 (t=80s, após cooldown de 60s): pode emitir alerta novamente
+        let mut alerts_b8 = 0;
+        for i in 0..10 {
+            if matches!(
+                guard.observe("api", id, 80_000 + i * 10),
+                SpikeDecision::Sampled { trip: Some(_) }
+            ) {
+                alerts_b8 += 1;
+            }
+        }
+        assert_eq!(alerts_b8, 1);
     }
 }

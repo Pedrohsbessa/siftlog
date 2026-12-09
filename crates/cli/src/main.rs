@@ -120,6 +120,9 @@ struct FilterArgs {
     /// Multiplicador EWMA para detecção adaptativa de spikes.
     #[arg(long, default_value_t = 6.0)]
     spike_multiplier: f64,
+    /// Intervalo mínimo em segundos entre alertas consecutivos do mesmo `(service, template)`.
+    #[arg(long, default_value_t = 300)]
+    alert_cooldown_secs: u64,
     /// Atributo JSON de topo a remover de eventos pass-through (pode repetir a flag).
     #[arg(long = "drop-attr")]
     drop_attrs: Vec<String>,
@@ -222,6 +225,8 @@ fn run_analyze(args: &AnalyzeArgs) -> Result<()> {
 fn run_filter(args: &FilterArgs) -> Result<()> {
     let window_ms = i64::try_from(args.window_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
     let bucket_ms = i64::try_from(args.spike_bucket_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
+    let alert_cooldown_ms =
+        i64::try_from(args.alert_cooldown_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
 
     let options = FilterOptions {
         reducer: ReducerConfig {
@@ -233,6 +238,7 @@ fn run_filter(args: &FilterArgs) -> Result<()> {
                 bucket_ms,
                 hard_cap_per_bucket: args.spike_cap,
                 spike_multiplier: args.spike_multiplier,
+                alert_cooldown_ms,
                 ..SpikeConfig::default()
             },
             window_ms,
