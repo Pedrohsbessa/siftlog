@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use flate2::Compression;
@@ -10,6 +10,7 @@ use siftlog_core::model::{LogEvent, Severity};
 use thiserror::Error;
 
 use crate::archive::manifest::{SegmentMetadata, append_manifest, load_manifest};
+use crate::archive::retention::{EvictionResult, RetentionPolicy, enforce_retention};
 
 const MAX_SERVICES_IN_ZONE_MAP: usize = 256;
 
@@ -23,13 +24,14 @@ pub enum ArchiveError {
     InvalidMaxRawBytes,
 }
 
-/// Configuração de rotação e compressão do *Flight Recorder*.
+/// Configuração de rotação, compressão e retenção do *Flight Recorder*.
 #[derive(Debug, Clone)]
 pub struct ArchiveConfig {
     pub dir: PathBuf,
     pub max_events_per_segment: u64,
     pub max_raw_bytes_per_segment: u64,
     pub compression_level: u32,
+    pub retention: RetentionPolicy,
 }
 
 impl ArchiveConfig {
@@ -39,8 +41,16 @@ impl ArchiveConfig {
             max_events_per_segment: 10_000,
             max_raw_bytes_per_segment: 8 * 1024 * 1024,
             compression_level: 3,
+            retention: RetentionPolicy::default(),
         }
     }
+}
+
+/// Resultado de um segmento fechado atomicamente (metadados + eventual poda por retenção).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedSegment {
+    pub metadata: SegmentMetadata,
+    pub eviction: EvictionResult,
 }
 
 /// Estatísticas consolidadas de arquivamento lossless.
@@ -50,6 +60,8 @@ pub struct ArchiveStats {
     pub events_archived: u64,
     pub raw_bytes: u64,
     pub compressed_bytes: u64,
+    pub segments_evicted: u64,
+    pub bytes_evicted: u64,
 }
 
 impl ArchiveStats {
@@ -106,7 +118,7 @@ impl FlightRecorder {
 
         fs::create_dir_all(&config.dir)?;
         let existing = load_manifest(&config.dir)?;
-        let next_seq = (existing.len() as u64) + 1;
+        let next_seq = next_sequence_from_manifest(&existing);
 
         Ok(Self {
             config,
@@ -114,6 +126,10 @@ impl FlightRecorder {
             active: None,
             stats: ArchiveStats::default(),
         })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.config.dir
     }
 
     pub const fn stats(&self) -> ArchiveStats {
@@ -125,7 +141,7 @@ impl FlightRecorder {
         &mut self,
         raw_line: &[u8],
         event: &LogEvent,
-    ) -> Result<Option<SegmentMetadata>, ArchiveError> {
+    ) -> Result<Option<SealedSegment>, ArchiveError> {
         if self.active.is_none() {
             self.open_new_segment(event.timestamp_ms)?;
         }
@@ -162,6 +178,11 @@ impl FlightRecorder {
         }
     }
 
+    /// Fecha atomicamente o segmento aberto (se houver), aplica retenção e retorna seus metadados.
+    pub fn flush(&mut self) -> Result<Option<SealedSegment>, ArchiveError> {
+        self.seal_active_segment()
+    }
+
     /// Fecha atomicamente qualquer segmento aberto, registra no manifesto e retorna as estatísticas.
     pub fn finish(mut self) -> Result<ArchiveStats, ArchiveError> {
         let _ = self.seal_active_segment()?;
@@ -194,7 +215,7 @@ impl FlightRecorder {
         Ok(())
     }
 
-    fn seal_active_segment(&mut self) -> Result<Option<SegmentMetadata>, ArchiveError> {
+    fn seal_active_segment(&mut self) -> Result<Option<SealedSegment>, ArchiveError> {
         let Some(seg) = self.active.take() else {
             return Ok(None);
         };
@@ -228,8 +249,36 @@ impl FlightRecorder {
         self.stats.raw_bytes += meta.raw_bytes;
         self.stats.compressed_bytes += meta.compressed_bytes;
 
-        Ok(Some(meta))
+        let eviction = if self.config.retention.is_configured() {
+            let now_ms = meta.max_timestamp_ms.unwrap_or_else(current_epoch_ms);
+            let res = enforce_retention(&self.config.dir, self.config.retention, now_ms)?;
+            self.stats.segments_evicted += res.segments_evicted;
+            self.stats.bytes_evicted += res.bytes_evicted;
+            res
+        } else {
+            EvictionResult::default()
+        };
+
+        Ok(Some(SealedSegment {
+            metadata: meta,
+            eviction,
+        }))
     }
+}
+
+fn next_sequence_from_manifest(existing: &[SegmentMetadata]) -> u64 {
+    let max_parsed = existing
+        .iter()
+        .filter_map(|m| parse_segment_seq(&m.file_name))
+        .max()
+        .unwrap_or(0);
+    max_parsed.max(existing.len() as u64).saturating_add(1)
+}
+
+fn parse_segment_seq(file_name: &str) -> Option<u64> {
+    let rest = file_name.strip_prefix("seg-")?;
+    let seq_str = rest.split('-').next()?;
+    seq_str.parse::<u64>().ok()
 }
 
 fn current_epoch_ms() -> i64 {
@@ -308,5 +357,53 @@ mod tests {
         let manifest_after = load_manifest(dir.path()).unwrap();
         assert_eq!(manifest_after.len(), 4);
         assert!(manifest_after[3].file_name.starts_with("seg-000004-"));
+    }
+
+    #[test]
+    fn enforces_retention_on_rotation_and_keeps_monotonic_sequence_after_reopen() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = ArchiveConfig::new(dir.path());
+        cfg.max_events_per_segment = 5;
+        cfg.retention = RetentionPolicy {
+            max_segments: Some(2),
+            ..Default::default()
+        };
+
+        let mut recorder = FlightRecorder::open(cfg.clone()).unwrap();
+        for i in 0..20_i64 {
+            let (line, ev) =
+                sample_event("api", Severity::Info, 10_000 + i * 100, &format!("m{i}"));
+            recorder.append(line.as_bytes(), &ev).unwrap();
+        }
+        let stats = recorder.finish().unwrap();
+
+        assert_eq!(stats.segments_written, 4);
+        assert_eq!(stats.segments_evicted, 2);
+        assert!(stats.bytes_evicted > 0);
+
+        let manifest = load_manifest(dir.path()).unwrap();
+        assert_eq!(manifest.len(), 2);
+        assert!(manifest[0].file_name.starts_with("seg-000003-"));
+        assert!(manifest[1].file_name.starts_with("seg-000004-"));
+
+        // Reabrir após poda deve continuar em seg-000005 (jamais sobrescrever seg-000003!)
+        let mut recorder2 = FlightRecorder::open(cfg).unwrap();
+        let (line, ev) = sample_event("api", Severity::Error, 90_000, "after reopen");
+        recorder2.append(line.as_bytes(), &ev).unwrap();
+        let stats2 = recorder2.finish().unwrap();
+        assert_eq!(stats2.segments_evicted, 1);
+
+        let manifest2 = load_manifest(dir.path()).unwrap();
+        assert_eq!(manifest2.len(), 2);
+        assert!(manifest2[0].file_name.starts_with("seg-000004-"));
+        assert!(manifest2[1].file_name.starts_with("seg-000005-"));
+
+        // Confirma que só restaram 2 arquivos `.jsonl.gz` no disco (0 órfãos)
+        let gz_files: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".jsonl.gz"))
+            .collect();
+        assert_eq!(gz_files.len(), 2);
     }
 }

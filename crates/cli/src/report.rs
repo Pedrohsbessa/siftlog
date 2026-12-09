@@ -228,9 +228,18 @@ pub fn render_filter_summary(
     );
 
     if let Some(arch) = outcome.archive_stats {
+        let eviction_note = if arch.segments_evicted > 0 {
+            format!(
+                " | podados: {} segs ({})",
+                arch.segments_evicted,
+                format_bytes(arch.bytes_evicted),
+            )
+        } else {
+            String::new()
+        };
         let _ = writeln!(
             out,
-            "  Flight Recorder    : {} eventos em {} segmentos | {} -> {} (-{:.1}% Gzip)",
+            "  Flight Recorder    : {} eventos em {} segmentos | {} -> {} (-{:.1}% Gzip){eviction_note}",
             format_u64(arch.events_archived),
             arch.segments_written,
             format_bytes(arch.raw_bytes),

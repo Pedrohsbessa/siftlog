@@ -13,7 +13,8 @@ use siftlog_core::reducer::{EventDecision, LogReducer, ReducerStats};
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 
-use crate::archive::FlightRecorder;
+use crate::archive::manifest::MANIFEST_FILE_NAME;
+use crate::archive::{FlightRecorder, S3Uploader, SealedSegment};
 use crate::proxy::auth::UpstreamAuth;
 use crate::proxy::metrics::ProxyMetrics;
 
@@ -35,6 +36,14 @@ pub(crate) struct IncomingRecord {
 pub(crate) type IngestBatch = Vec<IncomingRecord>;
 pub(crate) type OutboundLine = Vec<u8>;
 pub(crate) type ArchiveItem = (Vec<u8>, LogEvent);
+
+/// Lote atômico de upload frio: primeiro o segmento `.jsonl.gz`, depois o `manifest.jsonl`.
+#[derive(Debug)]
+pub(crate) struct S3SegmentUpload {
+    pub segment_name: String,
+    pub segment_bytes: Vec<u8>,
+    pub manifest_bytes: Vec<u8>,
+}
 
 /// Destino do Forwarder: HTTP real (`reqwest`), descarte local ou coletor em memória para testes.
 #[derive(Debug, Clone)]
@@ -159,20 +168,97 @@ pub(crate) async fn run_reducer_actor(
 pub(crate) fn run_archive_worker(
     mut recorder: FlightRecorder,
     mut archive_rx: mpsc::Receiver<ArchiveItem>,
+    s3_tx: Option<&mpsc::Sender<S3SegmentUpload>>,
     metrics: &ProxyMetrics,
 ) {
     while let Some((raw, event)) = archive_rx.blocking_recv() {
         match recorder.append(&raw, &event) {
-            Ok(_) => {
+            Ok(maybe_sealed) => {
                 metrics.archive_events.fetch_add(1, Ordering::Relaxed);
+                if let Some(sealed) = maybe_sealed {
+                    handle_sealed_segment(&recorder, &sealed, s3_tx, metrics);
+                }
             }
             Err(_) => {
                 metrics.archive_errors.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
-    if recorder.finish().is_err() {
-        metrics.archive_errors.fetch_add(1, Ordering::Relaxed);
+    match recorder.flush() {
+        Ok(Some(sealed)) => {
+            handle_sealed_segment(&recorder, &sealed, s3_tx, metrics);
+        }
+        Ok(None) => {}
+        Err(_) => {
+            metrics.archive_errors.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn handle_sealed_segment(
+    recorder: &FlightRecorder,
+    sealed: &SealedSegment,
+    s3_tx: Option<&mpsc::Sender<S3SegmentUpload>>,
+    metrics: &ProxyMetrics,
+) {
+    if sealed.eviction.segments_evicted > 0 {
+        metrics
+            .archive_evicted_segments
+            .fetch_add(sealed.eviction.segments_evicted, Ordering::Relaxed);
+    }
+
+    let Some(tx) = s3_tx else {
+        return;
+    };
+    let seg_path = recorder.dir().join(&sealed.metadata.file_name);
+    let manifest_path = recorder.dir().join(MANIFEST_FILE_NAME);
+    match (std::fs::read(&seg_path), std::fs::read(&manifest_path)) {
+        (Ok(segment_bytes), Ok(manifest_bytes)) => {
+            let job = S3SegmentUpload {
+                segment_name: sealed.metadata.file_name.clone(),
+                segment_bytes,
+                manifest_bytes,
+            };
+            if tx.try_send(job).is_err() {
+                metrics.archive_s3_errors.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        _ => {
+            metrics.archive_s3_errors.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Task assíncrona dedicada ao upload S3-compatible de segmentos fechados e manifesto.
+pub(crate) async fn run_s3_uploader(
+    uploader: S3Uploader,
+    mut s3_rx: mpsc::Receiver<S3SegmentUpload>,
+    metrics: Arc<ProxyMetrics>,
+) {
+    while let Some(job) = s3_rx.recv().await {
+        match uploader
+            .put_object(&job.segment_name, job.segment_bytes, "application/gzip")
+            .await
+        {
+            Ok(()) => {
+                if uploader
+                    .put_object(
+                        MANIFEST_FILE_NAME,
+                        job.manifest_bytes,
+                        "application/x-ndjson",
+                    )
+                    .await
+                    .is_ok()
+                {
+                    metrics.archive_s3_uploads.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    metrics.archive_s3_errors.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Err(_) => {
+                metrics.archive_s3_errors.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 }
 

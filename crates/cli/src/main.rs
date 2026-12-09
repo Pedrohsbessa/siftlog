@@ -30,7 +30,7 @@ enum Command {
     /// Filtra um stream NDJSON aplicando agregação temporal, circuit breaker e corte de atributos.
     Filter(FilterArgs),
     /// Sobe o proxy HTTP assíncrono com backpressure (429), agregação e `/metrics` Prometheus.
-    Proxy(ProxyArgs),
+    Proxy(Box<ProxyArgs>),
     /// Consulta ou reidrata logs brutos do *Flight Recorder* aplicando *segment pruning*.
     Replay(ReplayArgs),
 }
@@ -126,6 +126,47 @@ pub(crate) struct AnalyzeArgs {
 }
 
 #[derive(Debug, Args)]
+pub(crate) struct ArchiveRetentionArgs {
+    /// Diretório do *Flight Recorder* para arquivar 100% dos logs brutos em `.jsonl.gz`.
+    #[arg(long)]
+    pub archive_dir: Option<PathBuf>,
+    /// Máximo de eventos por segmento `.jsonl.gz` antes de rotacionar.
+    #[arg(long, default_value_t = 10_000)]
+    pub segment_events: u64,
+    /// Teto máximo de disco do archive local em MiB (poda segmentos antigos mantendo o mais recente).
+    #[arg(long)]
+    pub archive_max_mb: Option<u64>,
+    /// Quantidade máxima de segmentos `.jsonl.gz` mantidos no archive local.
+    #[arg(long)]
+    pub archive_max_segments: Option<usize>,
+    /// Retenção máxima (TTL) em segundos baseada no timestamp dos logs arquivados.
+    #[arg(long)]
+    pub archive_ttl_secs: Option<u64>,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct S3ArchiveArgs {
+    /// Endpoint S3-compatible para upload de segmentos (ex.: `http://minio:9000`).
+    #[arg(long = "archive-s3-endpoint")]
+    pub endpoint: Option<String>,
+    /// Bucket S3 de destino dos segmentos `.jsonl.gz` e `manifest.jsonl`.
+    #[arg(long = "archive-s3-bucket")]
+    pub bucket: Option<String>,
+    /// Prefixo opcional de chave no bucket S3 (ex.: `prod/siftlog`).
+    #[arg(long = "archive-s3-prefix", default_value = "")]
+    pub prefix: String,
+    /// Região AWS usada na assinatura Signature V4.
+    #[arg(long = "archive-s3-region", default_value = "us-east-1")]
+    pub region: String,
+    /// Access Key S3 (ou defina `SIFTLOG_S3_ACCESS_KEY` / `AWS_ACCESS_KEY_ID`).
+    #[arg(long = "archive-s3-access-key")]
+    pub access_key: Option<String>,
+    /// Secret Key S3 (ou defina `SIFTLOG_S3_SECRET_KEY` / `AWS_SECRET_ACCESS_KEY`).
+    #[arg(long = "archive-s3-secret-key")]
+    pub secret_key: Option<String>,
+}
+
+#[derive(Debug, Args)]
 pub(crate) struct FilterArgs {
     /// Arquivo NDJSON de entrada (se omitido, lê de stdin).
     pub file: Option<PathBuf>,
@@ -150,12 +191,8 @@ pub(crate) struct FilterArgs {
     /// Atributo JSON de topo a remover de eventos pass-through (pode repetir a flag).
     #[arg(long = "drop-attr")]
     pub drop_attrs: Vec<String>,
-    /// Diretório do *Flight Recorder* para arquivar 100% dos logs brutos em `.jsonl.gz`.
-    #[arg(long)]
-    pub archive_dir: Option<PathBuf>,
-    /// Máximo de eventos por segmento `.jsonl.gz` antes de rotacionar.
-    #[arg(long, default_value_t = 10_000)]
-    pub segment_events: u64,
+    #[command(flatten)]
+    pub archive: ArchiveRetentionArgs,
     /// Limite máximo de clusters Drain em memória (proteção anti-OOM).
     #[arg(long, default_value_t = 10_000)]
     pub max_clusters: usize,
@@ -190,12 +227,10 @@ pub(crate) struct ProxyArgs {
     /// Chave de API exigida em `/v1/logs` e `/api/v2/logs` (ou defina `SIFTLOG_API_KEY`).
     #[arg(long)]
     pub api_key: Option<String>,
-    /// Diretório do *Flight Recorder* para arquivar 100% dos logs brutos em `.jsonl.gz`.
-    #[arg(long)]
-    pub archive_dir: Option<PathBuf>,
-    /// Máximo de eventos por segmento `.jsonl.gz` antes de rotacionar.
-    #[arg(long, default_value_t = 10_000)]
-    pub segment_events: u64,
+    #[command(flatten)]
+    pub archive: ArchiveRetentionArgs,
+    #[command(flatten)]
+    pub s3: S3ArchiveArgs,
     /// Perfil tarifário usado no cálculo da métrica `siftlog_estimated_savings_usd`.
     #[arg(long, value_enum, default_value_t = VendorArg::Datadog)]
     pub vendor: VendorArg,

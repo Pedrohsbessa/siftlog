@@ -20,14 +20,16 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::archive::{ArchiveConfig, ArchiveError, FlightRecorder};
+use crate::archive::{
+    ArchiveConfig, ArchiveError, FlightRecorder, S3ArchiveConfig, S3Error, S3Uploader,
+};
 use crate::ndjson::DEFAULT_MAX_LINE_BYTES;
 use crate::proxy::auth::{ApiKey, UpstreamAuth};
 use crate::proxy::http::{HttpState, build_router};
 use crate::proxy::metrics::{MetricsSnapshot, ProxyMetrics};
 use crate::proxy::pipeline::{
     AlertTarget, ForwardTarget, ForwarderConfig, UpstreamFormat, run_alert_dispatcher,
-    run_archive_worker, run_forwarder, run_reducer_actor,
+    run_archive_worker, run_forwarder, run_reducer_actor, run_s3_uploader,
 };
 
 pub const DEFAULT_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -38,6 +40,10 @@ pub enum ProxyError {
     Reducer(#[from] ReducerError),
     #[error(transparent)]
     Archive(#[from] ArchiveError),
+    #[error(transparent)]
+    S3(#[from] S3Error),
+    #[error("upload S3 requer --archive-dir configurado para staging atômico dos segmentos")]
+    S3RequiresArchiveDir,
     #[error("erro ao vincular endereço TCP: {0}")]
     Bind(#[from] io::Error),
     #[error("queue_capacity deve ser >= 1")]
@@ -64,6 +70,8 @@ pub struct ProxyConfig {
     pub api_key: Option<ApiKey>,
     /// Configuração opcional do *Flight Recorder* para arquivar 100% dos logs brutos comprimidos.
     pub archive: Option<ArchiveConfig>,
+    /// Upload assíncrono opcional dos segmentos selados para armazenamento S3-compatible (`MinIO`/S3/R2).
+    pub s3_archive: Option<S3ArchiveConfig>,
     pub queue_capacity: usize,
     pub max_body_bytes: usize,
     pub max_line_bytes: usize,
@@ -86,6 +94,7 @@ impl Default for ProxyConfig {
             webhook_url: None,
             api_key: None,
             archive: None,
+            s3_archive: None,
             queue_capacity: 256,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             max_line_bytes: DEFAULT_MAX_LINE_BYTES,
@@ -106,6 +115,7 @@ pub struct RunningProxy {
     actor_task: JoinHandle<()>,
     forwarder_task: JoinHandle<()>,
     archive_task: Option<JoinHandle<()>>,
+    s3_task: Option<JoinHandle<()>>,
     alert_task: JoinHandle<()>,
 }
 
@@ -132,6 +142,9 @@ impl RunningProxy {
         if let Some(archive_task) = self.archive_task {
             let _ = archive_task.await;
         }
+        if let Some(s3_task) = self.s3_task {
+            let _ = s3_task.await;
+        }
         let _ = self.alert_task.await;
         let snapshot = self.metrics.snapshot();
         match server_res {
@@ -152,6 +165,7 @@ pub struct InMemoryProxy {
     actor_task: JoinHandle<()>,
     forwarder_task: JoinHandle<()>,
     archive_task: Option<JoinHandle<()>>,
+    s3_task: Option<JoinHandle<()>>,
     alert_task: JoinHandle<()>,
 }
 
@@ -175,6 +189,9 @@ impl InMemoryProxy {
         if let Some(archive_task) = self.archive_task {
             let _ = archive_task.await;
         }
+        if let Some(s3_task) = self.s3_task {
+            let _ = s3_task.await;
+        }
         let _ = self.alert_task.await;
 
         let batches = self
@@ -193,6 +210,7 @@ struct SpawnedPipeline {
     actor_task: JoinHandle<()>,
     forwarder_task: JoinHandle<()>,
     archive_task: Option<JoinHandle<()>>,
+    s3_task: Option<JoinHandle<()>>,
     alert_task: JoinHandle<()>,
 }
 
@@ -207,6 +225,9 @@ fn spawn_pipeline(
     if config.max_body_bytes < 256 {
         return Err(ProxyError::InvalidMaxBodyBytes(config.max_body_bytes));
     }
+    if config.s3_archive.is_some() && config.archive.is_none() {
+        return Err(ProxyError::S3RequiresArchiveDir);
+    }
 
     let reducer = LogReducer::new(config.reducer, SystemClock)?;
     let metrics = Arc::new(ProxyMetrics::default());
@@ -215,13 +236,23 @@ fn spawn_pipeline(
     let (outbound_tx, outbound_rx) = mpsc::channel(config.queue_capacity.saturating_mul(4));
     let (alert_tx, alert_rx) = mpsc::channel(64);
 
+    let (s3_tx, s3_task) = match config.s3_archive {
+        Some(s3_cfg) => {
+            let uploader = S3Uploader::new(s3_cfg)?;
+            let (tx, rx) = mpsc::channel(32);
+            let handle = tokio::spawn(run_s3_uploader(uploader, rx, Arc::clone(&metrics)));
+            (Some(tx), Some(handle))
+        }
+        None => (None, None),
+    };
+
     let (archive_tx, archive_task) = match config.archive {
         Some(archive_cfg) => {
             let recorder = FlightRecorder::open(archive_cfg)?;
             let (tx, rx) = mpsc::channel(config.queue_capacity.saturating_mul(8));
             let archive_metrics = Arc::clone(&metrics);
             let handle = tokio::task::spawn_blocking(move || {
-                run_archive_worker(recorder, rx, &archive_metrics);
+                run_archive_worker(recorder, rx, s3_tx.as_ref(), &archive_metrics);
             });
             (Some(tx), Some(handle))
         }
@@ -273,6 +304,7 @@ fn spawn_pipeline(
         actor_task,
         forwarder_task,
         archive_task,
+        s3_task,
         alert_task,
     })
 }
@@ -296,6 +328,7 @@ pub fn build_in_memory_proxy(config: ProxyConfig) -> Result<InMemoryProxy, Proxy
         actor_task: pipeline.actor_task,
         forwarder_task: pipeline.forwarder_task,
         archive_task: pipeline.archive_task,
+        s3_task: pipeline.s3_task,
         alert_task: pipeline.alert_task,
     })
 }
@@ -333,6 +366,7 @@ pub async fn start_proxy(config: ProxyConfig) -> Result<RunningProxy, ProxyError
         actor_task: pipeline.actor_task,
         forwarder_task: pipeline.forwarder_task,
         archive_task: pipeline.archive_task,
+        s3_task: pipeline.s3_task,
         alert_task: pipeline.alert_task,
     })
 }

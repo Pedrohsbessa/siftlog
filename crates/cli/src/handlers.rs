@@ -1,11 +1,12 @@
+use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, ErrorKind, Write};
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use siftlog_adapters::archive::{
-    ArchiveConfig, ReplayError, ReplayQuery, replay_archive, replay_to_http,
+    ArchiveConfig, ReplayError, ReplayQuery, RetentionPolicy, S3ArchiveConfig, replay_archive,
+    replay_to_http,
 };
 use siftlog_adapters::filter::{FilterError, FilterOptions, filter_ndjson_stream};
 use siftlog_adapters::generator::{GeneratorError, write_synthetic_logs};
@@ -21,8 +22,8 @@ use siftlog_core::reducer::ReducerConfig;
 use siftlog_core::spike::SpikeConfig;
 
 use crate::{
-    AnalyzeArgs, FilterArgs, GenArgs, OutputFormat, ProxyArgs, ReplayArgs, UpstreamFormatArg,
-    VendorArg, report,
+    AnalyzeArgs, ArchiveRetentionArgs, FilterArgs, GenArgs, OutputFormat, ProxyArgs, ReplayArgs,
+    S3ArchiveArgs, UpstreamFormatArg, VendorArg, report,
 };
 
 pub(crate) fn run_gen(args: &GenArgs) -> Result<()> {
@@ -102,10 +103,7 @@ pub(crate) fn run_filter(args: &FilterArgs) -> Result<()> {
     let alert_cooldown_ms =
         i64::try_from(args.alert_cooldown_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
 
-    let archive = args
-        .archive_dir
-        .as_deref()
-        .map(|dir| build_archive_config(dir, args.segment_events));
+    let archive = build_archive_config(&args.archive);
 
     let options = FilterOptions {
         reducer: ReducerConfig {
@@ -163,10 +161,7 @@ pub(crate) fn run_proxy(args: &ProxyArgs) -> Result<()> {
         let proxy = start_proxy(config).await?;
         let addr = proxy.local_addr();
         let upstream_label = args.upstream.as_deref().unwrap_or("<local-discard>");
-        let archive_label = args
-            .archive_dir
-            .as_ref()
-            .map_or_else(|| "<desabilitado>".to_owned(), |p| p.display().to_string());
+        let archive_label = format_archive_label(&args.archive, &args.s3);
 
         eprintln!("==========================================================================");
         eprintln!("  siftlog proxy — Sidecar FinOps HTTP Assíncrono");
@@ -207,7 +202,7 @@ pub(crate) fn run_proxy(args: &ProxyArgs) -> Result<()> {
         let final_snap = proxy.shutdown().await?;
         let savings = final_snap.estimated_savings_usd(&pricing);
         eprintln!(
-            "[siftlog] encerrado: {} eventos ({}) -> {} registros ({}) | -{:.1}% bytes | economia estimada: ${:.4} | archived={} | 429={} | spikes={}",
+            "[siftlog] encerrado: {} eventos ({}) -> {} registros ({}) | -{:.1}% bytes | economia estimada: ${:.4} | archived={} (evicted={}, s3_ok={}, s3_err={}) | 429={} | spikes={}",
             final_snap.input_events,
             report::format_bytes(final_snap.input_bytes),
             final_snap.output_records,
@@ -215,6 +210,9 @@ pub(crate) fn run_proxy(args: &ProxyArgs) -> Result<()> {
             final_snap.byte_reduction_ratio() * 100.0,
             savings,
             final_snap.archive_events,
+            final_snap.archive_evicted_segments,
+            final_snap.archive_s3_uploads,
+            final_snap.archive_s3_errors,
             final_snap.backpressure_rejections,
             final_snap.spike_alerts,
         );
@@ -231,10 +229,8 @@ fn build_proxy_config(args: &ProxyArgs, pricing: &PricingProfile) -> Result<Prox
     let api_key = resolve_api_key(args.api_key.as_deref())?;
     let upstream_auth =
         resolve_upstream_auth(args.upstream_api_key.as_deref(), &args.upstream_auth_header)?;
-    let archive = args
-        .archive_dir
-        .as_deref()
-        .map(|dir| build_archive_config(dir, args.segment_events));
+    let archive = build_archive_config(&args.archive);
+    let s3_archive = resolve_s3_archive(&args.s3)?;
 
     Ok(ProxyConfig {
         bind_addr: args.listen,
@@ -262,6 +258,7 @@ fn build_proxy_config(args: &ProxyArgs, pricing: &PricingProfile) -> Result<Prox
         webhook_url: args.webhook_url.clone(),
         api_key,
         archive,
+        s3_archive,
         queue_capacity: args.queue_capacity,
         max_body_bytes: args.max_body_kb.saturating_mul(1024),
         flush_interval: Duration::from_secs(args.window_secs.clamp(1, 5)),
@@ -321,10 +318,91 @@ pub(crate) fn run_replay(args: &ReplayArgs) -> Result<()> {
     Ok(())
 }
 
-fn build_archive_config(dir: &Path, segment_events: u64) -> ArchiveConfig {
+fn build_archive_config(args: &ArchiveRetentionArgs) -> Option<ArchiveConfig> {
+    let dir = args.archive_dir.as_deref()?;
     let mut cfg = ArchiveConfig::new(dir);
-    cfg.max_events_per_segment = segment_events;
-    cfg
+    cfg.max_events_per_segment = args.segment_events;
+    cfg.retention = RetentionPolicy {
+        max_total_bytes: args.archive_max_mb.map(|mb| mb.saturating_mul(1024 * 1024)),
+        max_segments: args.archive_max_segments,
+        max_age_ms: args
+            .archive_ttl_secs
+            .map(|secs| i64::try_from(secs.saturating_mul(1_000)).unwrap_or(i64::MAX)),
+    };
+    Some(cfg)
+}
+
+fn format_archive_label(archive: &ArchiveRetentionArgs, s3: &S3ArchiveArgs) -> String {
+    let Some(dir) = &archive.archive_dir else {
+        return "<desabilitado>".to_owned();
+    };
+    let mut label = dir.display().to_string();
+    let mut ret_parts = Vec::new();
+    if let Some(mb) = archive.archive_max_mb {
+        ret_parts.push(format!("max={mb}MiB"));
+    }
+    if let Some(seg) = archive.archive_max_segments {
+        ret_parts.push(format!("segs={seg}"));
+    }
+    if let Some(ttl) = archive.archive_ttl_secs {
+        ret_parts.push(format!("ttl={ttl}s"));
+    }
+    if !ret_parts.is_empty() {
+        let _ = write!(label, " [{}]", ret_parts.join(", "));
+    }
+    if let (Some(endpoint), Some(bucket)) = (&s3.endpoint, &s3.bucket) {
+        let prefix = s3.prefix.trim().trim_matches('/');
+        if prefix.is_empty() {
+            let _ = write!(label, " -> {endpoint}/{bucket}");
+        } else {
+            let _ = write!(label, " -> {endpoint}/{bucket}/{prefix}");
+        }
+    }
+    label
+}
+
+fn resolve_s3_archive(args: &S3ArchiveArgs) -> Result<Option<S3ArchiveConfig>> {
+    let (endpoint, bucket) = match (&args.endpoint, &args.bucket) {
+        (None, None) => return Ok(None),
+        (Some(_), None) => bail!("--archive-s3-endpoint exige --archive-s3-bucket"),
+        (None, Some(_)) => bail!("--archive-s3-bucket exige --archive-s3-endpoint"),
+        (Some(ep), Some(b)) => (ep.clone(), b.clone()),
+    };
+
+    let raw_access = args
+        .access_key
+        .clone()
+        .or_else(|| std::env::var("SIFTLOG_S3_ACCESS_KEY").ok())
+        .or_else(|| std::env::var("AWS_ACCESS_KEY_ID").ok())
+        .context(
+            "credencial S3 ausente: defina --archive-s3-access-key, SIFTLOG_S3_ACCESS_KEY ou AWS_ACCESS_KEY_ID",
+        )?;
+    let raw_secret = args
+        .secret_key
+        .clone()
+        .or_else(|| std::env::var("SIFTLOG_S3_SECRET_KEY").ok())
+        .or_else(|| std::env::var("AWS_SECRET_ACCESS_KEY").ok())
+        .context(
+            "credencial S3 ausente: defina --archive-s3-secret-key, SIFTLOG_S3_SECRET_KEY ou AWS_SECRET_ACCESS_KEY",
+        )?;
+
+    let Some(access_key) = ApiKey::new(raw_access) else {
+        bail!("Access Key S3 não pode ser vazia");
+    };
+    let Some(secret_key) = ApiKey::new(raw_secret) else {
+        bail!("Secret Key S3 não pode ser vazia");
+    };
+
+    let cfg = S3ArchiveConfig {
+        endpoint,
+        bucket,
+        prefix: args.prefix.clone(),
+        region: args.region.clone(),
+        access_key,
+        secret_key,
+    };
+    cfg.validate()?;
+    Ok(Some(cfg))
 }
 
 const fn map_upstream_format(arg: UpstreamFormatArg) -> UpstreamFormat {
@@ -453,5 +531,69 @@ fn run_filter_io(
             let writer = BufWriter::with_capacity(64 * 1024, stdout.lock());
             filter_ndjson_stream(reader, writer, options, notifier)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    #[test]
+    fn maps_retention_flags_and_formats_archive_label_without_secrets() {
+        let arch = ArchiveRetentionArgs {
+            archive_dir: Some(PathBuf::from("/var/lib/siftlog/archive")),
+            segment_events: 5_000,
+            archive_max_mb: Some(128),
+            archive_max_segments: Some(10),
+            archive_ttl_secs: Some(3_600),
+        };
+        let cfg = build_archive_config(&arch).unwrap();
+        assert_eq!(cfg.max_events_per_segment, 5_000);
+        assert_eq!(cfg.retention.max_total_bytes, Some(128 * 1024 * 1024));
+        assert_eq!(cfg.retention.max_segments, Some(10));
+        assert_eq!(cfg.retention.max_age_ms, Some(3_600_000));
+
+        let s3 = S3ArchiveArgs {
+            endpoint: Some("http://minio:9000".to_owned()),
+            bucket: Some("siftlog-cold".to_owned()),
+            prefix: "/prod/".to_owned(),
+            region: "us-east-1".to_owned(),
+            access_key: Some("my_access".to_owned()),
+            secret_key: Some("ultra_secret_password".to_owned()),
+        };
+        let label = format_archive_label(&arch, &s3);
+        assert!(label.contains("max=128MiB"));
+        assert!(label.contains("segs=10"));
+        assert!(label.contains("ttl=3600s"));
+        assert!(label.contains("http://minio:9000/siftlog-cold/prod"));
+        assert!(!label.contains("ultra_secret_password"));
+        assert!(!label.contains("my_access"));
+    }
+
+    #[test]
+    fn resolves_s3_archive_fail_closed_when_incomplete() {
+        let missing_bucket = S3ArchiveArgs {
+            endpoint: Some("http://minio:9000".to_owned()),
+            bucket: None,
+            prefix: String::new(),
+            region: "us-east-1".to_owned(),
+            access_key: Some("ak".to_owned()),
+            secret_key: Some("sk".to_owned()),
+        };
+        assert!(resolve_s3_archive(&missing_bucket).is_err());
+
+        let valid = S3ArchiveArgs {
+            endpoint: Some("http://minio:9000".to_owned()),
+            bucket: Some("logs".to_owned()),
+            prefix: "e2e".to_owned(),
+            region: "us-east-1".to_owned(),
+            access_key: Some("ak".to_owned()),
+            secret_key: Some("sk".to_owned()),
+        };
+        let resolved = resolve_s3_archive(&valid).unwrap().unwrap();
+        assert_eq!(resolved.bucket, "logs");
+        assert_eq!(resolved.prefix, "e2e");
     }
 }

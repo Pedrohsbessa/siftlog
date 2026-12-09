@@ -6,11 +6,13 @@ use axum::body::Body;
 use axum::http::{Request, Response, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use siftlog_adapters::archive::{ArchiveConfig, ReplayQuery, replay_archive};
+use siftlog_adapters::archive::{
+    ArchiveConfig, ReplayQuery, RetentionPolicy, S3ArchiveConfig, load_manifest, replay_archive,
+};
 use siftlog_adapters::ndjson::DEFAULT_MAX_LINE_BYTES;
 use siftlog_adapters::proxy::auth::ApiKey;
 use siftlog_adapters::proxy::pipeline::UpstreamFormat;
-use siftlog_adapters::proxy::{InMemoryProxy, ProxyConfig, build_in_memory_proxy};
+use siftlog_adapters::proxy::{InMemoryProxy, ProxyConfig, ProxyError, build_in_memory_proxy};
 use siftlog_core::pricing::{PricingProfile, Vendor};
 use siftlog_core::reducer::ReducerConfig;
 use siftlog_core::spike::SpikeConfig;
@@ -440,4 +442,82 @@ async fn accepts_gzip_body_and_blocks_zip_bomb_corrupt_gzip_and_unknown_encoding
     let (batches, _) = proxy.shutdown().await;
     let items = decode_batches(&batches);
     assert_eq!(items.len(), 2);
+}
+
+#[tokio::test]
+async fn enforces_archive_retention_in_proxy_and_rejects_s3_without_archive_dir() {
+    // 1. Fail-closed: s3_archive sem archive_dir deve falhar na inicialização
+    let bad_cfg = ProxyConfig {
+        s3_archive: Some(S3ArchiveConfig {
+            endpoint: "http://minio:9000".to_owned(),
+            bucket: "logs".to_owned(),
+            prefix: String::new(),
+            region: "us-east-1".to_owned(),
+            access_key: ApiKey::new("ak").unwrap(),
+            secret_key: ApiKey::new("sk").unwrap(),
+        }),
+        ..Default::default()
+    };
+    assert!(matches!(
+        build_in_memory_proxy(bad_cfg),
+        Err(ProxyError::S3RequiresArchiveDir)
+    ));
+
+    // 2. Retenção no proxy: 50 eventos com 10/segmento -> 5 segmentos, max_segments=2 -> 3 podados
+    let archive_dir = tempfile::TempDir::new().unwrap();
+    let mut archive_cfg = ArchiveConfig::new(archive_dir.path());
+    archive_cfg.max_events_per_segment = 10;
+    archive_cfg.retention = RetentionPolicy {
+        max_segments: Some(2),
+        ..Default::default()
+    };
+
+    let proxy = build_in_memory_proxy(ProxyConfig {
+        archive: Some(archive_cfg),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let batch: Vec<Value> = (0..50)
+        .map(|i| {
+            json!({
+                "timestamp": 1_765_230_000_000_i64 + i * 1_000,
+                "service": "ret-svc",
+                "level": "INFO",
+                "message": format!("retention event #{i}")
+            })
+        })
+        .collect();
+    let resp = send(
+        &proxy,
+        "POST",
+        "/api/v2/logs",
+        Body::from(serde_json::to_vec(&batch).unwrap()),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+
+    // Aguarda worker de arquivo selar os 5 segmentos e podar os 3 mais antigos
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let metrics_resp = send(&proxy, "GET", "/metrics", Body::empty()).await;
+    let prom_bytes = metrics_resp.into_body().collect().await.unwrap().to_bytes();
+    let prom = String::from_utf8(prom_bytes.to_vec()).unwrap();
+    assert!(prom.contains("siftlog_archive_evicted_segments_total 3"));
+
+    let (_, _) = proxy.shutdown().await;
+
+    let manifest = load_manifest(archive_dir.path()).unwrap();
+    assert_eq!(manifest.len(), 2);
+    assert!(manifest[0].file_name.starts_with("seg-000004-"));
+    assert!(manifest[1].file_name.starts_with("seg-000005-"));
+
+    let mut replayed = Vec::new();
+    let outcome = replay_archive(
+        archive_dir.path(),
+        &ReplayQuery::default(),
+        &mut replayed,
+        DEFAULT_MAX_LINE_BYTES,
+    )
+    .unwrap();
+    assert_eq!(outcome.events_matched, 20);
 }

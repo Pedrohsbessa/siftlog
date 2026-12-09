@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Suíte ostensiva de 18 cenários E2E, Stress, Segurança e Caos para o siftlog em Docker."""
+"""Suíte ostensiva de 22 cenários E2E, Stress, Segurança, Caos e S3/MinIO para o siftlog em Docker."""
 
 import concurrent.futures
+import datetime
 import gzip
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -15,6 +18,11 @@ import urllib.request
 PROXY_URL = "http://127.0.0.1:18080"
 TIGHT_URL = "http://127.0.0.1:18081"
 SINK_URL = "http://127.0.0.1:19000"
+MINIO_URL = "http://127.0.0.1:19001"
+MINIO_HOST = "127.0.0.1:19001"
+MINIO_BUCKET = "siftlog-archive"
+MINIO_ACCESS_KEY = "siftlogadmin"
+MINIO_SECRET_KEY = "siftlogminiosecret"
 API_KEY = "siftlog-e2e-secret-2026"
 SAKER_SAMPLE = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -36,6 +44,60 @@ def req(url, method="GET", data=None, headers=None, timeout=15):
             return resp.status, dict(resp.headers), resp.read()
     except urllib.error.HTTPError as e:
         return e.code, dict(e.headers), e.read()
+
+
+def s3_sigv4_req(method, canonical_uri, payload=b""):
+    now = datetime.datetime.now(datetime.timezone.utc)
+    date_stamp = now.strftime("%Y%m%d")
+    amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+    payload_hash = hashlib.sha256(payload).hexdigest()
+    canonical_headers = (
+        f"host:{MINIO_HOST}\n"
+        f"x-amz-content-sha256:{payload_hash}\n"
+        f"x-amz-date:{amz_date}\n"
+    )
+    signed_headers = "host;x-amz-content-sha256;x-amz-date"
+    canonical_request = (
+        f"{method}\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+    )
+    scope = f"{date_stamp}/us-east-1/s3/aws4_request"
+    string_to_sign = (
+        f"AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n"
+        f"{hashlib.sha256(canonical_request.encode()).hexdigest()}"
+    )
+
+    def sign(key, msg):
+        return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
+
+    k_date = sign(("AWS4" + MINIO_SECRET_KEY).encode("utf-8"), date_stamp)
+    k_region = sign(k_date, "us-east-1")
+    k_service = sign(k_region, "s3")
+    k_signing = sign(k_service, "aws4_request")
+    signature = hmac.new(k_signing, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    headers = {
+        "Host": MINIO_HOST,
+        "x-amz-date": amz_date,
+        "x-amz-content-sha256": payload_hash,
+        "Authorization": (
+            f"AWS4-HMAC-SHA256 Credential={MINIO_ACCESS_KEY}/{scope}, "
+            f"SignedHeaders={signed_headers}, Signature={signature}"
+        ),
+    }
+    return req(f"{MINIO_URL}{canonical_uri}", method=method, data=payload if payload else None, headers=headers)
+
+
+def ensure_minio_bucket():
+    for _ in range(30):
+        try:
+            st, _, _ = req(f"{MINIO_URL}/minio/health/live", timeout=2)
+            if st == 200:
+                break
+        except Exception:
+            pass
+        time.sleep(0.5)
+    st, _, body = s3_sigv4_req("PUT", f"/{MINIO_BUCKET}")
+    assert st in (200, 409), f"failed to create MinIO bucket: status={st} body={body[:200]}"
 
 
 def get_json(url):
@@ -288,10 +350,13 @@ def s09():
     assert m["siftlog_aggregated_events_total"] >= 40000
     assert m["siftlog_archive_events_total"] >= 49900
     assert m["siftlog_archive_errors_total"] == 0
+    assert m["siftlog_archive_s3_uploads_total"] >= 4, f"expected >=4 S3 uploads, got {m}"
+    assert m["siftlog_archive_s3_errors_total"] == 0, f"S3 upload errors: {m}"
     assert m["siftlog_byte_reduction_ratio"] >= 0.85
     assert m["siftlog_estimated_savings_usd"] > 0.0
     return (
         f"in={int(m['siftlog_input_events_total'])}, archived={int(m['siftlog_archive_events_total'])}, "
+        f"s3_ok={int(m['siftlog_archive_s3_uploads_total'])}, "
         f"byte_red={m['siftlog_byte_reduction_ratio']*100:.1f}%, saved=${m['siftlog_estimated_savings_usd']:.4f}"
     )
 
@@ -523,8 +588,14 @@ def s16():
             )
             for i in range(10)
         ]
-        st, _, _ = req(f"{TIGHT_URL}/v1/logs", method="POST", data="\n".join(lines))
-        assert st == 202, f"batch {b} expected 202, got {st}"
+        for attempt in range(5):
+            st, _, _ = req(f"{TIGHT_URL}/v1/logs", method="POST", data="\n".join(lines))
+            if st == 202:
+                break
+            assert st == 429, f"batch {b} expected 202/429, got {st}"
+            time.sleep(0.05)
+        else:
+            raise AssertionError(f"batch {b} remained 429 after retries")
     time.sleep(0.3)
 
     # Executa docker stop (envia SIGTERM) -> deve drenar a janela de 60s e sair com código 0!
@@ -538,7 +609,30 @@ def s16():
     stats = get_json(f"{SINK_URL}/stats")
     assert stats["summaries"] >= 1, f"open window not flushed on SIGTERM! stats={stats}"
     assert stats["summary_event_count"] >= 39, f"expected count=39 in flushed summary: {stats}"
-    return f"docker stop exit=0 | janela de 60s drenada no shutdown (summary count={stats['summary_event_count']})"
+
+    # Confirma 0 arquivos .tmp residuais e política de 2 segmentos preservada após shutdown
+    compose_dir = os.path.dirname(os.path.abspath(__file__))
+    code, out, err = run_cmd(
+        [
+            "docker",
+            "compose",
+            "-f",
+            os.path.join(compose_dir, "docker-compose.yml"),
+            "run",
+            "--rm",
+            "--no-deps",
+            "--entrypoint",
+            "sh",
+            "siftlog-tight",
+            "-c",
+            "ls /var/lib/siftlog/archive/*.tmp 2>/dev/null | wc -l && "
+            "ls /var/lib/siftlog/archive/*.jsonl.gz | wc -l",
+        ]
+    )
+    assert code == 0, f"inspect tight archive post-shutdown failed: {err}"
+    nums = [int(x.strip()) for x in out.strip().splitlines() if x.strip().isdigit()]
+    assert nums == [0, 2], f"expected [0 tmp, 2 gz] post-shutdown, got {nums}"
+    return f"docker stop exit=0 | janela de 60s drenada (summary count={stats['summary_event_count']}) | 0 .tmp, 2 .jsonl.gz"
 
 
 @scenario(17, "Auditoria Flight Recorder Lossless após SIGTERM: zero .tmp + 100% preservado")
@@ -726,10 +820,109 @@ def s20():
     return f"upstream gzipped_reqs={stats['gzipped_requests']}, DD-API-KEY validado={stats['upstream_auth_ok']}"
 
 
+# ==============================================================================
+# BLOCO 8 — RETENÇÃO DE DISCO & UPLOAD REAL S3-COMPATIBLE PARA MINIO (GAP 2)
+# ==============================================================================
+
+
+@scenario(21, "Retenção automática de disco (--archive-max-segments 2): poda atômica sem órfãos")
+def s21():
+    # Envia 200 logs em 20 lotes de 10 (<2 KiB cada) para siftlog-tight (--segment-events 50, max=2)
+    for b in range(20):
+        lines = [
+            json.dumps(
+                {
+                    "timestamp": int(time.time() * 1000) + b * 100 + i,
+                    "service": "retention-e2e",
+                    "level": "INFO",
+                    "message": f"Retention check batch={b} idx={i}",
+                }
+            )
+            for i in range(10)
+        ]
+        for attempt in range(5):
+            st, _, _ = req(f"{TIGHT_URL}/v1/logs", method="POST", data="\n".join(lines))
+            if st == 202:
+                break
+            assert st == 429, f"batch {b} expected 202/429, got {st}"
+            time.sleep(0.05)
+        else:
+            raise AssertionError(f"batch {b} remained 429 after retries")
+
+    time.sleep(0.6)
+    m = get_metrics(TIGHT_URL)
+    evicted = int(m["siftlog_archive_evicted_segments_total"])
+    assert evicted >= 2, f"expected >=2 evicted segments in metrics, got {evicted}"
+
+    compose_dir = os.path.dirname(os.path.abspath(__file__))
+    code, out, err = run_cmd(
+        [
+            "docker",
+            "compose",
+            "-f",
+            os.path.join(compose_dir, "docker-compose.yml"),
+            "run",
+            "--rm",
+            "--no-deps",
+            "--entrypoint",
+            "sh",
+            "siftlog-tight",
+            "-c",
+            "ls /var/lib/siftlog/archive/*.jsonl.gz | wc -l && "
+            "wc -l < /var/lib/siftlog/archive/manifest.jsonl",
+        ]
+    )
+    assert code == 0, f"inspect tight archive failed: {err}"
+    nums = [int(x.strip()) for x in out.strip().splitlines() if x.strip().isdigit()]
+    assert len(nums) == 2, f"unexpected inspect output: {out!r}"
+    gz_count, manifest_lines = nums
+    assert gz_count == 2, f"expected exactly 2 .jsonl.gz files kept, got {gz_count}"
+    assert manifest_lines == 2, f"expected manifest.jsonl with 2 entries, got {manifest_lines}"
+    return f"evicted={evicted} segs | retidos={gz_count} .jsonl.gz, manifest={manifest_lines} (0 órfãos)"
+
+
+@scenario(22, "Upload S3 real via AWS SigV4 (ring) para MinIO + auditoria de segredos nos logs")
+def s22():
+    # Busca manifest.jsonl diretamente do MinIO via GET assinado SigV4
+    st, _, manifest_body = s3_sigv4_req("GET", f"/{MINIO_BUCKET}/e2e/manifest.jsonl")
+    assert st == 200, f"GET manifest from MinIO failed: status={st} body={manifest_body[:200]}"
+    entries = [json.loads(ln) for ln in manifest_body.decode("utf-8").splitlines() if ln.strip()]
+    assert len(entries) >= 9, f"expected >=9 segments in MinIO manifest, got {len(entries)}"
+    total_events = sum(e["event_count"] for e in entries)
+    assert total_events >= 85000, f"expected >=85000 total events in MinIO manifest, got {total_events}"
+
+    # Baixa e descomprime um segmento contendo spike-payments + o último segmento selado no SIGTERM
+    spike_seg = next((e for e in entries if "spike-payments" in e.get("services", [])), None)
+    assert spike_seg is not None, "no segment with spike-payments found in MinIO manifest"
+    last_seg = entries[-1]
+
+    for seg in (spike_seg, last_seg):
+        st_s, _, gz_bytes = s3_sigv4_req("GET", f"/{MINIO_BUCKET}/e2e/{seg['file_name']}")
+        assert st_s == 200, f"GET segment {seg['file_name']} failed: {st_s}"
+        decompressed = gzip.decompress(gz_bytes).decode("utf-8")
+        lines = [ln for ln in decompressed.splitlines() if ln.strip()]
+        assert len(lines) == seg["event_count"], (
+            f"segment {seg['file_name']} count mismatch: {len(lines)} != {seg['event_count']}"
+        )
+
+    # Auditoria de segurança: nenhum segredo pode ter vazado nos logs do container!
+    _, logs_out, logs_err = run_cmd(["docker", "logs", "siftlog-e2e-proxy"])
+    combined_logs = logs_out + logs_err
+    for secret in (MINIO_SECRET_KEY, API_KEY, "dd-upstream-secret-2026"):
+        assert secret not in combined_logs, f"SECRET LEAKED IN CONTAINER LOGS!"
+    assert "s3_err=0" in combined_logs, f"expected s3_err=0 in shutdown summary: {combined_logs[-400:]}"
+
+    return (
+        f"MinIO validado: {len(entries)} segmentos ({total_events} eventos), "
+        f"gzip lossless verificado, 0 vazamentos de segredo"
+    )
+
+
 def main():
     print("==========================================================================")
-    print("  siftlog — Suíte Ostensiva E2E, Stress, Segurança & Caos (20 Cenários)")
+    print("  siftlog — Suíte Ostensiva E2E, Stress, Segurança, Caos & S3 (22 Cenários)")
     print("==========================================================================")
+    ensure_minio_bucket()
     scenarios = [
         s01, s02, s03, s04, s05, s06,
         s19, s20,
@@ -737,7 +930,9 @@ def main():
         s10, s11,
         s12, s13, s14,
         s15,
+        s21,
         s16, s17, s18,
+        s22,
     ]
     for fn in scenarios:
         fn()

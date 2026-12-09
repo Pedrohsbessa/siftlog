@@ -1023,6 +1023,7 @@ dependencies = [
  "flate2",
  "http-body-util",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "siftlog-core",

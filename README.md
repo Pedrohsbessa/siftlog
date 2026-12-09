@@ -36,12 +36,24 @@ cargo build --release
 # Consultar ou reidratar logs brutos de um incidente com segment pruning
 ./target/release/siftlog replay ./archive --service saker-grpc --min-severity error --limit 20
 
-# Subir o proxy HTTP assíncrono (com API Key opcional + Flight Recorder + /metrics Prometheus)
-SIFTLOG_API_KEY="minha-chave" ./target/release/siftlog proxy \
+# Subir o proxy HTTP assíncrono (API Key, upstream gzip+auth, retenção local + S3/MinIO e /metrics)
+SIFTLOG_API_KEY="minha-chave" \
+SIFTLOG_UPSTREAM_API_KEY="dd-key" \
+SIFTLOG_S3_ACCESS_KEY="minioadmin" \
+SIFTLOG_S3_SECRET_KEY="miniopass" \
+./target/release/siftlog proxy \
   --listen 127.0.0.1:8080 \
+  --upstream https://http-intake.logs.datadoghq.com/api/v2/logs \
+  --upstream-gzip \
   --window-secs 60 \
   --drop-attr kubernetes \
-  --archive-dir ./archive
+  --archive-dir ./archive \
+  --archive-max-mb 512 \
+  --archive-max-segments 20 \
+  --archive-ttl-secs 86400 \
+  --archive-s3-endpoint http://127.0.0.1:9000 \
+  --archive-s3-bucket siftlog-archive \
+  --archive-s3-prefix prod
 curl -s http://127.0.0.1:8080/metrics
 ```
 
@@ -52,6 +64,6 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
-# Laboratório E2E completo em Docker (18 cenários: segurança, 50k logs, caos, 429, SIGTERM e replay HTTP)
+# Laboratório E2E completo em Docker (22 cenários: segurança, gzip/zip-bomb, 50k logs, caos, 429, retenção, SIGTERM, replay e S3/MinIO)
 ./e2e/run-e2e.sh
 ```

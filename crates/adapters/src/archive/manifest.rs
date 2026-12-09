@@ -125,6 +125,23 @@ pub fn append_manifest(archive_dir: &Path, meta: &SegmentMetadata) -> io::Result
     Ok(())
 }
 
+/// Reescreve `manifest.jsonl` atomicamente (`.tmp -> sync_data -> rename`) após poda de retenção.
+pub fn rewrite_manifest(archive_dir: &Path, segments: &[SegmentMetadata]) -> io::Result<()> {
+    let final_path = archive_dir.join(MANIFEST_FILE_NAME);
+    let tmp_path = archive_dir.join(format!("{MANIFEST_FILE_NAME}.tmp"));
+    let mut file = File::create(&tmp_path)?;
+    for meta in segments {
+        let encoded = serde_json::to_vec(meta)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        file.write_all(&encoded)?;
+        file.write_all(b"\n")?;
+    }
+    file.sync_data()?;
+    drop(file);
+    std::fs::rename(&tmp_path, &final_path)?;
+    Ok(())
+}
+
 /// Lê todos os segmentos válidos registrados no `manifest.jsonl`, rejeitando nomes inseguros.
 pub fn load_manifest(archive_dir: &Path) -> io::Result<Vec<SegmentMetadata>> {
     let manifest_path = archive_dir.join(MANIFEST_FILE_NAME);
