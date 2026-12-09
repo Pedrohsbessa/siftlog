@@ -427,7 +427,7 @@ fn format_u64(value: u64) -> String {
     let bytes = digits.as_bytes();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (idx, &b) in bytes.iter().enumerate() {
-        if idx > 0 && (bytes.len() - idx) % 3 == 0 {
+        if idx > 0 && (bytes.len() - idx).is_multiple_of(3) {
             out.push(',');
         }
         out.push(char::from(b));

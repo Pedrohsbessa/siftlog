@@ -4,14 +4,17 @@ mod report;
 
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, ErrorKind, Write};
+use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use siftlog_adapters::filter::{FilterError, FilterOptions, filter_ndjson_stream};
 use siftlog_adapters::generator::{GeneratorError, write_synthetic_logs};
 use siftlog_adapters::ndjson::{DEFAULT_MAX_LINE_BYTES, ingest_ndjson_reader};
+use siftlog_adapters::proxy::pipeline::UpstreamFormat;
+use siftlog_adapters::proxy::{ProxyConfig, start_proxy};
 use siftlog_core::analyzer::{AnalyzerConfig, FinOpsAnalyzer};
 use siftlog_core::drain::DrainConfig;
 use siftlog_core::ports::VecNotifier;
@@ -38,6 +41,8 @@ enum Command {
     Analyze(AnalyzeArgs),
     /// Filtra um stream NDJSON aplicando agregação temporal, circuit breaker e corte de atributos.
     Filter(FilterArgs),
+    /// Sobe o proxy HTTP assíncrono com backpressure (429), agregação e `/metrics` Prometheus.
+    Proxy(ProxyArgs),
 }
 
 #[derive(Debug, Args)]
@@ -66,6 +71,12 @@ enum VendorArg {
 enum OutputFormat {
     Table,
     Json,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum UpstreamFormatArg {
+    Ndjson,
+    JsonArray,
 }
 
 #[derive(Debug, Args)]
@@ -134,13 +145,81 @@ struct FilterArgs {
     quiet: bool,
 }
 
+#[derive(Debug, Args)]
+struct ProxyArgs {
+    /// Endereço e porta de escuta do proxy HTTP.
+    #[arg(long, default_value = "127.0.0.1:8080")]
+    listen: SocketAddr,
+    /// URL HTTP de destino para envio dos logs reduzidos (omitir = modo local/dry-run).
+    #[arg(long)]
+    upstream: Option<String>,
+    /// Formato dos micro-batches enviados ao upstream.
+    #[arg(long, value_enum, default_value_t = UpstreamFormatArg::Ndjson)]
+    upstream_format: UpstreamFormatArg,
+    /// URL de webhook (Slack/Discord/HTTP) para alertas do *Spike Circuit Breaker*.
+    #[arg(long)]
+    webhook_url: Option<String>,
+    /// Perfil tarifário usado no cálculo da métrica `siftlog_estimated_savings_usd`.
+    #[arg(long, value_enum, default_value_t = VendorArg::Datadog)]
+    vendor: VendorArg,
+    /// Preço por GB ingerido em USD (quando `--vendor custom`).
+    #[arg(long, default_value_t = 0.50)]
+    price_per_gb: f64,
+    /// Preço por 1M de eventos indexados em USD (quando `--vendor custom`).
+    #[arg(long, default_value_t = 0.0)]
+    price_per_million: f64,
+    /// Duração da janela de agregação de logs repetitivos em segundos.
+    #[arg(long, default_value_t = 60)]
+    window_secs: u64,
+    /// Duração do bucket do *Spike Circuit Breaker* em segundos.
+    #[arg(long, default_value_t = 10)]
+    spike_bucket_secs: u64,
+    /// Teto absoluto de eventos por bucket antes de abrir o circuit breaker.
+    #[arg(long, default_value_t = 500)]
+    spike_cap: u64,
+    /// Multiplicador EWMA para detecção adaptativa de spikes.
+    #[arg(long, default_value_t = 6.0)]
+    spike_multiplier: f64,
+    /// Intervalo mínimo em segundos entre alertas consecutivos do mesmo `(service, template)`.
+    #[arg(long, default_value_t = 300)]
+    alert_cooldown_secs: u64,
+    /// Atributo JSON de topo a remover de eventos pass-through (pode repetir a flag).
+    #[arg(long = "drop-attr")]
+    drop_attrs: Vec<String>,
+    /// Capacidade máxima de lotes na fila interna antes de responder HTTP 429.
+    #[arg(long, default_value_t = 256)]
+    queue_capacity: usize,
+    /// Tamanho máximo de payload HTTP em KiB (acima disso retorna HTTP 413).
+    #[arg(long, default_value_t = 4096)]
+    max_body_kb: usize,
+    /// Limite máximo de clusters Drain em memória (proteção anti-OOM).
+    #[arg(long, default_value_t = 10_000)]
+    max_clusters: usize,
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Gen(args) => run_gen(&args),
         Command::Analyze(args) => run_analyze(&args),
         Command::Filter(args) => run_filter(&args),
+        Command::Proxy(args) => run_proxy(&args),
     }
+}
+
+fn resolve_pricing(
+    vendor: VendorArg,
+    price_per_gb: f64,
+    price_per_million: f64,
+) -> Result<PricingProfile> {
+    let profile = match vendor {
+        VendorArg::Datadog => PricingProfile::for_vendor(Vendor::Datadog),
+        VendorArg::Cloudwatch => PricingProfile::for_vendor(Vendor::CloudWatch),
+        VendorArg::Newrelic => PricingProfile::for_vendor(Vendor::NewRelic),
+        VendorArg::GrafanaCloud => PricingProfile::for_vendor(Vendor::GrafanaCloud),
+        VendorArg::Custom => PricingProfile::custom("Custom", price_per_gb, price_per_million)?,
+    };
+    Ok(profile)
 }
 
 fn run_gen(args: &GenArgs) -> Result<()> {
@@ -169,15 +248,7 @@ fn run_gen(args: &GenArgs) -> Result<()> {
 }
 
 fn run_analyze(args: &AnalyzeArgs) -> Result<()> {
-    let pricing = match args.vendor {
-        VendorArg::Datadog => PricingProfile::for_vendor(Vendor::Datadog),
-        VendorArg::Cloudwatch => PricingProfile::for_vendor(Vendor::CloudWatch),
-        VendorArg::Newrelic => PricingProfile::for_vendor(Vendor::NewRelic),
-        VendorArg::GrafanaCloud => PricingProfile::for_vendor(Vendor::GrafanaCloud),
-        VendorArg::Custom => {
-            PricingProfile::custom("Custom", args.price_per_gb, args.price_per_million)?
-        }
-    };
+    let pricing = resolve_pricing(args.vendor, args.price_per_gb, args.price_per_million)?;
 
     let config = AnalyzerConfig {
         drain: DrainConfig {
@@ -266,6 +337,118 @@ fn run_filter(args: &FilterArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn run_proxy(args: &ProxyArgs) -> Result<()> {
+    let pricing = resolve_pricing(args.vendor, args.price_per_gb, args.price_per_million)?;
+    let window_ms = i64::try_from(args.window_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
+    let bucket_ms = i64::try_from(args.spike_bucket_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
+    let alert_cooldown_ms =
+        i64::try_from(args.alert_cooldown_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
+
+    let config = ProxyConfig {
+        bind_addr: args.listen,
+        reducer: ReducerConfig {
+            drain: DrainConfig {
+                max_clusters: args.max_clusters,
+                ..DrainConfig::default()
+            },
+            spike: SpikeConfig {
+                bucket_ms,
+                hard_cap_per_bucket: args.spike_cap,
+                spike_multiplier: args.spike_multiplier,
+                alert_cooldown_ms,
+                ..SpikeConfig::default()
+            },
+            window_ms,
+            ..ReducerConfig::default()
+        },
+        pricing: pricing.clone(),
+        drop_attributes: args.drop_attrs.clone(),
+        upstream_url: args.upstream.clone(),
+        upstream_format: match args.upstream_format {
+            UpstreamFormatArg::Ndjson => UpstreamFormat::Ndjson,
+            UpstreamFormatArg::JsonArray => UpstreamFormat::JsonArray,
+        },
+        webhook_url: args.webhook_url.clone(),
+        queue_capacity: args.queue_capacity,
+        max_body_bytes: args.max_body_kb.saturating_mul(1024),
+        flush_interval: Duration::from_secs(args.window_secs.clamp(1, 5)),
+        ..ProxyConfig::default()
+    };
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("falha ao inicializar runtime Tokio")?;
+
+    rt.block_on(async move {
+        let proxy = start_proxy(config).await?;
+        let addr = proxy.local_addr();
+        let upstream_label = args.upstream.as_deref().unwrap_or("<local-discard>");
+
+        eprintln!("==========================================================================");
+        eprintln!("  siftlog proxy — Sidecar FinOps HTTP Assíncrono");
+        eprintln!("==========================================================================");
+        eprintln!("  Ingestão   : http://{addr}/v1/logs  |  http://{addr}/api/v2/logs");
+        eprintln!("  Métricas   : http://{addr}/metrics  |  Health: http://{addr}/healthz");
+        eprintln!("  Upstream   : {upstream_label}");
+        eprintln!(
+            "  Política   : janela={}s | spike_cap={}/{}s | fila={} | body_max={} KiB",
+            args.window_secs,
+            args.spike_cap,
+            args.spike_bucket_secs,
+            args.queue_capacity,
+            args.max_body_kb
+        );
+        eprintln!("  Pressione Ctrl+C para graceful shutdown (drena fila + flush final)...");
+
+        wait_for_shutdown_signal().await;
+        eprintln!("\n[siftlog] encerrando ordenadamente (drenando fila e janelas ativas)...");
+
+        let final_snap = proxy.shutdown().await?;
+
+        let savings = final_snap.estimated_savings_usd(&pricing);
+        eprintln!(
+            "[siftlog] encerrado: {} eventos ({}) -> {} registros ({}) | -{:.1}% bytes | economia estimada: ${:.4} | 429={} | spikes={}",
+            final_snap.input_events,
+            report::format_bytes(final_snap.input_bytes),
+            final_snap.output_records,
+            report::format_bytes(final_snap.output_bytes),
+            final_snap.byte_reduction_ratio() * 100.0,
+            savings,
+            final_snap.backpressure_rejections,
+            final_snap.spike_alerts,
+        );
+        Ok(())
+    })
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let ctrl_c = async {
+            let _ = tokio::signal::ctrl_c().await;
+        };
+        let terminate = async {
+            if let Ok(mut sigterm) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            {
+                sigterm.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            () = ctrl_c => {}
+            () = terminate => {}
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 fn run_filter_io(
