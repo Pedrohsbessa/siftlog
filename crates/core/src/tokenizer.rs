@@ -40,6 +40,9 @@ fn normalize_token(raw: &str) -> Option<Cow<'_, str>> {
         if let Some(mask) = classify_scalar(val) {
             return Some(Cow::Owned(format!("{key}={mask}")));
         }
+        if let Some(masked_path) = mask_path_segments(val) {
+            return Some(Cow::Owned(format!("{key}={masked_path}")));
+        }
         if val.len() == raw_val.len() {
             return Some(Cow::Borrowed(trimmed));
         }
@@ -49,12 +52,38 @@ fn normalize_token(raw: &str) -> Option<Cow<'_, str>> {
     if let Some(mask) = classify_scalar(trimmed) {
         return Some(Cow::Borrowed(mask));
     }
+    if let Some(masked_path) = mask_path_segments(trimmed) {
+        return Some(Cow::Owned(masked_path));
+    }
 
     Some(Cow::Borrowed(trimmed))
 }
 
 fn strip_wrappers(token: &str) -> &str {
     token.trim_matches(WRAPPER_CHARS)
+}
+
+fn mask_path_segments(path: &str) -> Option<String> {
+    if !path.starts_with('/') || path.len() <= 1 {
+        return None;
+    }
+    let has_dynamic = path
+        .split('/')
+        .any(|seg| !seg.is_empty() && classify_scalar(seg).is_some());
+    if !has_dynamic {
+        return None;
+    }
+
+    let mut out = String::with_capacity(path.len());
+    for (idx, seg) in path.split('/').enumerate() {
+        if idx > 0 {
+            out.push('/');
+        }
+        if !seg.is_empty() {
+            out.push_str(classify_scalar(seg).unwrap_or(seg));
+        }
+    }
+    Some(out)
 }
 
 fn is_valid_kv_key(key: &str) -> bool {
@@ -321,5 +350,28 @@ mod tests {
         assert!(is_dynamic_token("v2"));
         assert!(!is_dynamic_token("checkout"));
         assert!(!is_dynamic_token("status=ok"));
+    }
+
+    #[test]
+    fn masks_dynamic_segments_inside_http_paths_and_kv_paths() {
+        let msg = "POST /api/items/550e8400-e29b-41d4-a716-446655440000 /api/v1/users/42/orders/9876 route=/api/status/503";
+        let got = to_strings(tokenize(msg));
+        assert_eq!(
+            got,
+            vec![
+                "POST",
+                "/api/items/<UUID>",
+                "/api/v1/users/<NUM>/orders/<NUM>",
+                "route=/api/status/<NUM>"
+            ]
+        );
+
+        // Paths puramente estáticos continuam sendo emprestados sem alocação
+        let static_tokens = tokenize("GET /api/health path=/api/health");
+        assert!(matches!(static_tokens[1], Cow::Borrowed("/api/health")));
+        assert!(matches!(
+            static_tokens[2],
+            Cow::Borrowed("path=/api/health")
+        ));
     }
 }

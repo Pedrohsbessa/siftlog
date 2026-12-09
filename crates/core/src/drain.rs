@@ -262,10 +262,23 @@ fn sequence_similarity(template: &[String], incoming: &[Cow<'_, str>]) -> (f64, 
 
 fn merge_tokens(template: &mut [String], incoming: &[Cow<'_, str>]) {
     for (tpl, inc) in template.iter_mut().zip(incoming.iter()) {
-        if tpl != inc.as_ref() && tpl != WILDCARD {
-            tpl.clear();
-            tpl.push_str(WILDCARD);
+        let inc_str = inc.as_ref();
+        if tpl == inc_str || tpl == WILDCARD {
+            continue;
         }
+        if let Some((tpl_key, tpl_val)) = tpl.split_once('=')
+            && let Some((inc_key, _)) = inc_str.split_once('=')
+            && !tpl_key.is_empty()
+            && tpl_key == inc_key
+        {
+            if tpl_val != WILDCARD {
+                tpl.truncate(tpl_key.len() + 1);
+                tpl.push_str(WILDCARD);
+            }
+            continue;
+        }
+        tpl.clear();
+        tpl.push_str(WILDCARD);
     }
 }
 
@@ -428,5 +441,47 @@ mod tests {
         assert!(!m3.is_overflow);
         assert!(!m4.is_overflow);
         assert_eq!(drain.cluster_count(), 4);
+    }
+
+    #[test]
+    fn preserves_key_prefix_when_merging_varying_kv_values() {
+        let mut drain = DrainEngine::new(DrainConfig::default()).unwrap();
+
+        let a = drain.ingest_message("Script pm.test passed suite=auth-flow assertions=4");
+        let b = drain.ingest_message("Script pm.test passed suite=items-crud assertions=9");
+        let c = drain.ingest_message("Script pm.test passed suite=grpc-echo assertions=2");
+
+        assert_eq!(a.template_id, b.template_id);
+        assert_eq!(b.template_id, c.template_id);
+        assert_eq!(
+            drain.cluster(a.template_id).unwrap().render(),
+            "Script pm.test passed suite=<*> assertions=<NUM>"
+        );
+
+        // Se outro campo diferente ocupar a mesma posição, generaliza para wildcard puro
+        let d = drain.ingest_message("Script pm.test passed group=smoke assertions=3");
+        assert_eq!(d.template_id, a.template_id);
+        assert_eq!(
+            drain.cluster(a.template_id).unwrap().render(),
+            "Script pm.test passed <*> assertions=<NUM>"
+        );
+    }
+
+    #[test]
+    fn clusters_http_paths_preserving_static_route_segments() {
+        let mut drain = DrainEngine::new(DrainConfig::default()).unwrap();
+
+        let a = drain.ingest_message(
+            "Proxy captured POST /api/items/550e8400-e29b-41d4-a716-446655440000 status=201",
+        );
+        let b = drain.ingest_message(
+            "Proxy captured POST /api/items/11111111-2222-3333-4444-555555555555 status=201",
+        );
+
+        assert_eq!(a.template_id, b.template_id);
+        assert_eq!(
+            drain.cluster(a.template_id).unwrap().render(),
+            "Proxy captured POST /api/items/<UUID> status=<NUM>"
+        );
     }
 }
