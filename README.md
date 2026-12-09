@@ -26,15 +26,22 @@ cargo build --release
 # Analisar um arquivo NDJSON existente com saída JSON
 ./target/release/siftlog analyze prod-sample.jsonl --vendor cloudwatch --format json
 
-# Filtrar um stream NDJSON com agregação temporal, Spike Circuit Breaker e remoção de atributos
+# Filtrar um stream NDJSON com agregação temporal, Spike Circuit Breaker e Flight Recorder lossless
 ./target/release/siftlog filter prod-sample.jsonl \
   --window-secs 60 \
   --drop-attr kubernetes \
+  --archive-dir ./archive \
   --output filtered.jsonl
 
-# Subir o proxy HTTP assíncrono (aceita NDJSON em /v1/logs e Datadog JSON Array em /api/v2/logs)
-./target/release/siftlog proxy --listen 127.0.0.1:8080 --window-secs 60 --drop-attr kubernetes
-# Consultar métricas Prometheus em tempo real:
+# Consultar ou reidratar logs brutos de um incidente com segment pruning
+./target/release/siftlog replay ./archive --service saker-grpc --min-severity error --limit 20
+
+# Subir o proxy HTTP assíncrono (com API Key opcional + Flight Recorder + /metrics Prometheus)
+SIFTLOG_API_KEY="minha-chave" ./target/release/siftlog proxy \
+  --listen 127.0.0.1:8080 \
+  --window-secs 60 \
+  --drop-attr kubernetes \
+  --archive-dir ./archive
 curl -s http://127.0.0.1:8080/metrics
 ```
 

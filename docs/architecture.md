@@ -161,6 +161,27 @@ Ao receber `Ctrl+C` / `SIGTERM` (ou `CancellationToken` em testes):
 
 ---
 
-## Roadmap Próximo Milestone
+## Escopo do Milestone 4 — *Flight Recorder* Lossless (`archive`) + `siftlog replay`
 
-- **Milestone 4:** *Flight Recorder* lossless em Apache Parquet + Zstd (`arrow-rs`) e comando `siftlog replay`.
+### Arquitetura Dual-Path (Hot Path Reduzido + Cold Path 100% Lossless)
+
+Enquanto o *hot path* reduz ~90–95% do volume enviado ao backend caro (Datadog/CloudWatch), o **Flight Recorder** preserva **100% dos logs brutos originais** em disco com compressão Gzip (~85–92% de compressão) e escrita atômica:
+
+```text
+archive_dir/
+├── manifest.jsonl                   # Índice com zone-maps (min/max ts, services, max_severity)
+├── seg-000001-1765230000000.jsonl.gz
+└── seg-000002-1765231200000.jsonl.gz
+```
+
+### Garantias de Engenharia e Segurança
+
+1. **Escrita Atômica:** cada segmento é gravado em `<nome>.tmp`, finalizado (`GzEncoder::finish` + `sync_all`) e promovido via `rename` antes de ser registrado no `manifest.jsonl` — zero segmento corrompido em crash ou `Ctrl+C`.
+2. ***Zone-Map / Segment Pruning*:** `siftlog replay` lê o `manifest.jsonl` primeiro e ignora segmentos inteiros cujo `[min_ts, max_ts]`, conjunto de `services` ou `max_severity` não possa casar com a consulta — sem descomprimir um único byte desses arquivos.
+3. **Proteção contra Path Traversal:** o leitor de manifesto rejeita qualquer `file_name` contendo `/`, `\` ou `..`.
+4. **Não-Bloqueio do Tokio:** no `siftlog proxy`, o arquivamento roda via canal dedicado (*cold path*) usando `tokio::task::spawn_blocking` para não travar worker threads assíncronas com compressão/disco.
+
+### Subcomando `siftlog replay`
+
+- `siftlog replay <ARCHIVE_DIR> [--service SVC] [--min-severity WARN] [--from-ms TS] [--to-ms TS] [--contains TEXT] [--limit N] [--output FILE | --to-url URL]`
+- Consulta local (`stdout`/`--output`) ou reidratação direta de um incidente para um endpoint HTTP (`--to-url`).
