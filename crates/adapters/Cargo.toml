@@ -27,3 +27,7 @@ tower = { version = "0.5.3", features = ["util"] }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "engine_bench"
+harness = false

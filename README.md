@@ -72,6 +72,12 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
+# Benchmarks em --release (throughput + p50/p95/p99/p99.9 dos 5 hot paths)
+cargo bench -p siftlog-adapters --bench engine_bench
+
+# Validação dos manifests Kubernetes (Kustomize + Pod Security Restricted)
+kubectl kustomize deploy/k8s
+
 # Laboratório E2E completo em Docker (26 cenários: segurança, gzip/zip-bomb, políticas TOML + hot-reload, OTLP Protobuf/JSON + Tail-Based Sampling, 50k logs, caos, 429, retenção, SIGTERM, replay e S3/MinIO)
 ./e2e/run-e2e.sh
 ```
