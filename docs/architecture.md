@@ -1,187 +1,92 @@
-# siftlog — Especificação de Arquitetura (v0.1 / Milestone 1)
+# siftlog — Especificação de Arquitetura (v1.0)
 
 ## Visão Geral
 
-O **siftlog** é um motor em Rust de **FinOps para Observabilidade**: ele analisa fluxos de logs em alta vazão, descobre padrões repetitivos usando mineração de templates (**Drain**), identifica atributos JSON "obesos", projeta custos por provedor de observabilidade e (nos próximos milestones) atua como proxy de redução com *Spike Circuit Breaker* e *Flight Recorder* lossless em Parquet.
+O **siftlog** é um motor e sidecar de **FinOps para Observabilidade** escrito em **Rust (Edition 2024, `unsafe_code = "forbid"`)**. Ele reduz radicalmente custos de ingestão/indexação em backends de observabilidade (Datadog, AWS CloudWatch, New Relic, Grafana Cloud) sem perda de fidelidade operacional:
 
-## Diagrama de Dependências (Hexagonal)
+- **Hot Path Reduzido**: descoberta de templates em streaming (**Drain**), agregação temporal de ruído repetitivo, corte de atributos JSON obesos, *Spike Circuit Breaker* adaptativo (EWMA + amostragem logarítmica), políticas declarativas por serviço (`siftlog.toml`) com hot-reload sem restart e *Tail-Based Sampling* inteligente para Traces OTLP.
+- **Cold Path 100% Lossless (*Flight Recorder*)**: arquivamento atômico em segmentos `.jsonl.gz` com *zone-maps*, retenção automática de disco, upload assíncrono S3-compatible em Rust puro (AWS Signature V4 via `ring`) e reidratação sob demanda via `siftlog replay`.
+
+---
+
+## Arquitetura Hexagonal & Pipeline Concorrente
+
+`siftlog-core` permanece **100% puro** (zero I/O, zero `tokio`, zero `serde_json`, zero `prost`). Toda a camada assíncrona, HTTP, OTLP, TOML, disco e S3 vive em `siftlog-adapters`, conectada pelo binário único `siftlog-cli`.
 
 ```mermaid
 flowchart LR
-    CLI["siftlog-cli (clap + report)"] --> ADAPTERS["siftlog-adapters (NDJSON, Gen, HTTP, Parquet)"]
-    CLI --> CORE["siftlog-core (Domínio Puro)"]
-    ADAPTERS --> CORE
+    CLIENTS["Apps / OTel SDKs\n(NDJSON, Datadog, OTLP Protobuf/JSON, Gzip)"] -->|"API Key + BodyLimit\n+ Anti-Zip-Bomb"| AXUM["Axum 0.8 HTTP\n/v1/logs, /api/v2/logs, /v1/traces\n/admin/reload, /metrics, /livez, /readyz"]
+    AXUM -->|"bounded mpsc\n(full -> 429)"| ACTOR["Reducer Actor\n(Drain + SpikeGuard + PolicySet)"]
+    AXUM -->|"POST /admin/reload\n+ SIGHUP"| CTRL["PolicyReloader\n(spawn_blocking TOML)"]
+    CTRL -->|"ControlCommand\n(barreira causal)"| ACTOR
+    AXUM -->|"bounded mpsc\n(/v1/traces)"| TACTOR["Trace Actor\n(Tail-Based Sampler)"]
+    ACTOR -->|"Hot Path"| LFWD["Log Forwarder\n(Gzip + UpstreamAuth)"]
+    ACTOR -->|"Cold Path 100%"| ARCH["Flight Recorder\n(spawn_blocking .jsonl.gz + Retenção)"]
+    ARCH -->|"Segmento + Manifest"| S3["S3Uploader\n(AWS SigV4 via ring)"]
+    ACTOR -->|"SpikeAlert"| ALERT["Alert Dispatcher\n(Webhook / stderr)"]
+    TACTOR -->|"Traces Retidos"| TFWD["Trace Forwarder\n(Gzip + UpstreamAuth)"]
+    ACTOR -.->|"AtomicU64 lock-free"| METRICS["ProxyMetrics (/metrics)"]
+    TACTOR -.->|"AtomicU64 lock-free"| METRICS
 ```
 
-- `siftlog-core` **não depende** de nenhum adaptador ou runtime assíncrono.
-- Fronteiras de I/O entram apenas em `siftlog-adapters` e são conectadas no `siftlog-cli`.
+---
+
+## Módulos de Domínio (`crates/core`)
+
+1. **`model.rs`**: `Severity` (`Trace..Fatal`), `LogEvent`, `TemplateId` (`TemplateId(0)` reservado para `<OVERFLOW>`).
+2. **`tokenizer.rs`**: tokenização *zero-copy* com `Cow<'_, str>`, mascaramento de UUID, IPv4, ISO-8601, e-mail, hex, números/durações/tamanhos, segmentos dinâmicos de rotas HTTP (`/api/items/<UUID>`) e pares `chave=<MASK>`.
+3. **`drain.rs`**: árvore de prefixos *Drain* baseada em Arena/Slab com teto rígido `max_clusters` (anti-OOM) e fusão *in-place* preservando chaves `chave=<*>`.
+4. **`pricing.rs` & `analyzer.rs`**: perfis tarifários (`Datadog`, `CloudWatch`, `NewRelic`, `GrafanaCloud`, `Custom`) e Raio-X FinOps em streaming (`siftlog analyze`).
+5. **`ports.rs`**: traits `Clock` (`ManualClock` determinístico / `SystemClock`), `AlertNotifier` e `AggregatedSummary`.
+6. **`spike.rs`**: *Spike Circuit Breaker* por `(service, TemplateId)` com baseline EWMA (protegida contra envenenamento em spikes), *hard cap*, amostragem logarítmica (`is_power_of_two`), `alert_cooldown_ms` anti-*alert storm* e overrides por serviço.
+7. **`policy.rs`**: `PolicySet` e `ServicePolicy` com precedência determinística `services[svc] > defaults > CLI`, suportando `LowSignalMode` (`Aggregate`, `PassThrough`, `Drop`), `window_ms`, `spike_hard_cap`, `spike_multiplier`, `high_signal_min` e `drop_attributes` por serviço.
+8. **`reducer.rs`**: `LogReducer<C: Clock>` integrando `DrainEngine`, `SpikeGuard`, `PolicySet` e janelas temporais com sweep amortizado e `apply_policies` atômico.
+9. **`trace.rs`**: `TraceSampler<C: Clock, T>` (*Tail-Based Sampling* anti-OOM) com decisão *all-or-nothing* por `trace_id`: retém 100% dos traces com erro (`Error`), lentos (`>= slow_threshold_ms`) ou operações inéditas (`NovelOperation`), e aplica amostragem determinística via hash FNV-1a do `trace_id` para traces saudáveis e rápidos.
 
 ---
 
-## Escopo do Milestone 1 — Raio-X FinOps (`analyze` + `gen`)
+## Adaptadores, Segurança & Produção (`crates/adapters` + `crates/cli`)
 
-### 1. Modelo de Domínio (`siftlog-core::model`)
+### 1. Ingestão HTTP, OTLP Nativo & Defesa Anti-DoS
+- **`POST /v1/logs`**: aceita NDJSON, Datadog JSON Array, OTLP/HTTP JSON (`{"resourceLogs": [...]}`) e OTLP/HTTP Protobuf (`Content-Type: application/x-protobuf` via `prost` sem `protoc`).
+- **`POST /v1/traces`**: aceita OTLP/HTTP Protobuf e OTLP/HTTP JSON (`{"resourceSpans": [...]}`), alimentando o `TraceActor` lock-free.
+- **`Content-Encoding: gzip`**: descompressão limitada com `Read::take(max_decompressed + 1)` bloqueando *Zip-Bombs* (`413`), gzip corrompido (`400`) e encodings desconhecidos (`415`).
+- **Autenticação *Fail-Closed***: middleware `ApiKey` com comparação *constant-time* (`Authorization: Bearer` ou `DD-API-KEY`) protegendo `/v1/logs`, `/api/v2/logs`, `/v1/traces` e `/admin/reload`, com redação de segredos em `Debug` e logs.
+- **Saída ao Upstream**: suporte a `--upstream-gzip` e `UpstreamAuth` (`SIFTLOG_UPSTREAM_API_KEY` + `--upstream-auth-header dd-api-key|bearer|<custom>`).
+- **Probes K8s**: `/healthz`, `/livez` (sempre `200 OK`) e `/readyz` (`200 OK` ou `503` sob fila saturada para *backpressure shedding* nativo).
 
-- `Severity`: `Trace | Debug | Info | Warn | Error | Fatal` (ordenável, `is_high_signal()` retorna `true` para `Warn`, `Error`, `Fatal`).
-- `AttributeSize`: `(key: String, byte_len: usize)` — tamanho em bytes serializados de cada atributo de topo do evento.
-- `LogEvent`:
-  - `timestamp_ms: Option<i64>`
-  - `service: String`
-  - `severity: Severity`
-  - `message: String`
-  - `raw_bytes: usize` (tamanho real da linha em bytes UTF-8)
-  - `attributes: Vec<AttributeSize>` (peso dos campos extras do log)
+### 2. Hot-Reload Sem Restart (`siftlog.toml`)
+- Carregamento via `policy_config.rs` com `#[serde(deny_unknown_fields)]` e limite de leitura de 1 MiB.
+- Gatilhos: **`POST /admin/reload`** (protegido por `ApiKey`) e **`SIGHUP`** (padrão POSIX/Kubernetes).
+- Leitura/validação fora do Actor (`spawn_blocking`) + barreira causal limitada no `ReducerActor` drenando lotes pendentes de `ingest_rx` antes da troca atômica; arquivos inválidos são rejeitados preservando 100% a política anterior.
 
-### 2. Tokenizer Semântico (`siftlog-core::tokenizer`)
-
-Divide a mensagem de log em tokens normalizados preservando a estrutura estática e substituindo partes variáveis:
-
-| Padrão | Substituição | Exemplo |
-| --- | --- | --- |
-| UUID v4/genérico | `<UUID>` | `550e8400-e29b-41d4-a716-446655440000` -> `<UUID>` |
-| Timestamp ISO-8601 | `<TS>` | `2026-12-08T21:50:00Z` -> `<TS>` |
-| Endereço IPv4 (com porta opcional) | `<IP>` | `10.0.4.21:8080` -> `<IP>` |
-| E-mail | `<EMAIL>` | `ana@empresa.com` -> `<EMAIL>` |
-| Hex longo (`0x...` ou >= 8 hex com dígitos) | `<HEX>` | `0xdeadbeef`, `a3f901c2b8` -> `<HEX>` |
-| Número / duração / tamanho | `<NUM>` | `42`, `3.14`, `125ms`, `512KB` -> `<NUM>` |
-| Par `chave=valor` | `chave=<MASK>` | `user_id=98123` -> `user_id=<NUM>` |
-
-### 3. Motor Drain (`siftlog-core::drain`)
-
-Implementação determinística e com **memória limitada** do algoritmo *Drain* (Prefix Tree):
-
-- **Configuração (`DrainConfig`)**:
-  - `depth: usize` (padrão `4`, mínimo `3`) — profundidade da árvore (raiz + comprimento + prefixos + folhas).
-  - `sim_threshold: f64` (padrão `0.5`, intervalo `(0.0, 1.0]`) — fração mínima de tokens idênticos para agrupar no mesmo template.
-  - `max_children: usize` (padrão `100`) — limite de filhos por nó interno antes de rotear para wildcard `<*>`.
-  - `max_clusters: usize` (padrão `10_000`) — teto rígido de templates distintos (**invariante anti-OOM**).
-- **Comportamento de Overflow**: ao atingir `max_clusters`, novos padrões inéditos são agrupados no cluster reservado `TemplateId(0)` (`<OVERFLOW>`) com contador próprio, sem crescer memória infinitamente.
-
-### 4. Precificação FinOps (`siftlog-core::pricing`)
-
-Modelos transparentes de custo mensal baseado em **GB ingeridos** e **milhões de eventos indexados**:
-
-- `Datadog`: \$0.10/GB ingerido + \$1.70 / 1M eventos indexados (estimativa padrão 15d).
-- `CloudWatch`: \$0.50/GB ingerido + \$0.00 / 1M eventos (cobrança pura por volume).
-- `NewRelic`: \$0.35/GB ingerido + \$0.00 / 1M eventos.
-- `GrafanaCloud`: \$0.50/GB ingerido + \$0.00 / 1M eventos.
-- `Custom { per_gb_usd, per_million_events_usd }`.
-
-### 5. Analisador FinOps (`siftlog-core::analyzer`)
-
-Processa eventos em streaming (`ingest(&mut self, event: &LogEvent)`) mantendo consumo de memória constante e gera `FinOpsReport`:
-
-- Totais: eventos válidos, linhas malformadas, total de bytes, templates únicos, eventos em overflow.
-- Distribuição por `Severity` e por `Service`.
-- **Top Templates Vilões** (ordenados por bytes consumidos), com sugestão automática de ação:
-  - `Keep`: `Warn`/`Error`/`Fatal` ou templates raros (`count < min_repetitions`).
-  - `Aggregate`: `Trace`/`Debug`/`Info` repetitivos (`count >= min_repetitions`), estimando redução para `max(1, count / aggregation_ratio)` eventos resumo.
-- **Top Atributos Obesos**: chaves JSON extras ordenadas por bytes acumulados e % do volume total.
-- **Estimativa Financeira**: custo atual da amostra (e projeção mensal com fator configurável), custo pós-redução estimada e economia em USD e %.
-
-### 6. CLI (`siftlog-cli`)
-
-- `siftlog gen [--count 20000] [--seed 42] [--output FILE]`
-  - Gera stream NDJSON determinístico simulando microserviços reais (`checkout-api`, `auth-service`, `k8s-ingress`, `payments-worker`), incluindo healthchecks, logs `INFO` com UUID/latência, metadados gigantes de Kubernetes e um burst de erros.
-- `siftlog analyze [FILE] [--vendor datadog|cloudwatch|newrelic|grafana-cloud|custom] [--price-per-gb F] [--price-per-million F] [--top 10] [--monthly-scale 1.0] [--format table|json]`
-  - Lê de `FILE` ou `stdin` linha a linha (limite `max_line_bytes = 1 MiB`), executa o analisador e exibe o Raio-X FinOps.
+### 3. *Flight Recorder*, Retenção e Upload S3-Compatible
+- Escrita atômica `.tmp -> sync_data -> rename` em segmentos `.jsonl.gz` + `manifest.jsonl` com *zone-maps* e proteção contra *path traversal*.
+- Retenção local (`--archive-max-mb`, `--archive-max-segments`, `--archive-ttl-secs`) reescrevendo `manifest.jsonl` atomicamente antes de remover arquivos antigos, preservando o segmento mais recente e mantendo sequência `seg-XXXXXX` estritamente monotônica.
+- `S3Uploader` em Rust puro assinando requisições `PUT` com **AWS Signature V4 (`ring`)**, compatível com AWS S3, `MinIO`, Cloudflare R2 e `SeaweedFS`, subindo primeiro o `.jsonl.gz` e depois o `manifest.jsonl` com drenagem garantida no `SIGTERM`.
 
 ---
 
-## Escopo do Milestone 2 — Motor de Redução Temporal + *Spike Circuit Breaker* (`filter`)
+## Performance Medida (`--release` single-core)
 
-### 1. Portas / Inversão de Dependência (`siftlog-core::ports`)
+Medições obtidas via `cargo bench -p siftlog-adapters --bench engine_bench`:
 
-- `Clock`: abstrai o tempo em milissegundos (`now_ms(&self) -> i64`). Permite testes 100% determinísticos via `FakeClock` (zero `sleep`) e operação em tempo real via `SystemClock`.
-- `AlertNotifier`: recebe `SpikeAlert` quando o circuit breaker dispara por anomalia de taxa ou estouro de teto.
-- `RecordSink`: recebe `ReducedRecord` (`PassThrough` ou `AggregatedSummary`).
+| Hot Path | Throughput | Vazão | p50 | p99 | p99.9 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `Tokenizer` (`Cow<'_, str>`) | 1.48M msg/s | 116.8 MB/s | 584 ns | 1.33 µs | 6.21 µs |
+| `DrainEngine` (Arena/Slab) | 2.01M msg/s | 159.0 MB/s | 458 ns | 709 ns | 3.58 µs |
+| `LogReducer` completo | **1.83M ev/s** | **733.2 MB/s** | **500 ns** | **709 ns** | **2.83 µs** |
+| `TraceSampler` (Tail-Based) | **7.55M span/s** | **1,583.1 MB/s** | **84 ns** | **208 ns** | **1.00 µs** |
+| OTLP Logs Protobuf (100/lote) | 1.36M logs/s | 140.6 MB/s | 72.2 µs/lote | 92.8 µs/lote | 114.8 µs/lote |
+| OTLP Traces Protobuf (100/lote) | 1.63M spans/s | 146.5 MB/s | 60.5 µs/lote | 78.6 µs/lote | 101.5 µs/lote |
 
-### 2. *Spike Circuit Breaker* (`siftlog-core::spike`)
-
-Protege a fatura contra deploys com `LOG_LEVEL=DEBUG` ou loops infinitos de erro:
-
-- Monitora contagem por chave `(service, TemplateId)` em janelas fixas (`bucket_ms`, padrão `10_000` ms).
-- Mantém baseline adaptativo via **EWMA** (*Exponentially Weighted Moving Average*, `alpha` padrão `0.3`) após `warmup_buckets` janelas.
-- **Disparo (`Tripped`)** ocorre quando `count_in_bucket > hard_cap_per_bucket` **ou** (após warmup) `count_in_bucket >= min_spike_count && count_in_bucket > ewma * spike_multiplier`.
-- **Amostragem logarítmica:** durante um spike, apenas ocorrências cujo excesso seja potência de 2 (`1, 2, 4, 8, 16, 32...`) passam — mantendo visibilidade do incidente sem explodir a fatura.
-- **Anti-Alert-Storm:** emite no máximo 1 `SpikeAlert` por chave a cada janela em que o breaker dispara.
-- **Anti-OOM:** tabela limitada por `max_tracked_keys` (padrão `10_000`).
-
-### 3. Motor de Redução Ativa (`siftlog-core::reducer`)
-
-Decide o destino de cada `LogEvent` em streaming:
-
-1. **Circuit Breaker primeiro:** se o `SpikeGuard` estiver disparado para `(service, template_id)`:
-   - Emite `PassThrough` apenas nas potências de 2 (amostragem logarítmica); demais eventos são contabilizados como `DroppedBySpike`.
-2. **Alto sinal (`WARN`/`ERROR`/`FATAL`) e Novidades (`is_new == true`):**
-   - Passam imediatamente (`PassThrough`).
-3. **Ruído repetitivo (`TRACE`/`DEBUG`/`INFO`):**
-   - Acumulados em janelas temporais (`window_ms`, padrão `60_000` ms), limitadas por `max_active_windows` (anti-OOM).
-   - Ao expirar a janela (ou em `flush()`), emite **1 `AggregatedSummary`** com `template`, `count`, `total_bytes`, `first_seen_ms`, `last_seen_ms` e `sample_message`.
-
-### 4. Subcomando `siftlog filter` (`siftlog-cli` + `siftlog-adapters`)
-
-- `siftlog filter [FILE] [--output FILE] [--window-secs 60] [--spike-cap 500] [--spike-multiplier 8.0] [--drop-attr KEY]...`
-- Processa NDJSON em streaming (usando timestamp do próprio evento em modo offline), remove atributos obesos configurados em `--drop-attr`, emite logs originais + resumos agregados em NDJSON (`stdout`/`--output`) e imprime telemetria FinOps + alertas de spike em `stderr`.
+Memória residente observada em container hardened (`mem_limit: 64m`) sob carga simultânea de 50.000 logs reais + 30.000 templates únicos + OTLP Traces + upload `MinIO` S3: **17.7–24.2 MiB / 64 MiB**.
 
 ---
 
-## Escopo do Milestone 3 — Proxy HTTP Assíncrono (`siftlog proxy`)
+## Deploy Cloud-Native & CI/CD
 
-### Arquitetura Concorrente (Actor Pattern sem `Mutex`)
-
-`siftlog-core` permanece **100% síncrono e sem dependências de I/O**. Toda a camada assíncrona vive em `siftlog-adapters::proxy`:
-
-```mermaid
-flowchart LR
-    CLIENT["Clientes HTTP (NDJSON / JSON Array / Datadog)"] --> AXUM["Axum Server (/v1/logs, /api/v2/logs, /metrics, /healthz)"]
-    AXUM -->|"bounded mpsc (try_send -> 429)"| ACTOR["Reducer Actor (tokio::select! + flush timer)"]
-    ACTOR -->|"bounded mpsc"| FWD["Forwarder Task (micro-batch HTTP reqwest)"]
-    ACTOR -->|"bounded mpsc"| ALERT["Alert Task (Webhook / stderr)"]
-    ACTOR -.->|"AtomicU64 lock-free"| METRICS["ProxyMetrics (/metrics Prometheus)"]
-```
-
-### Contratos HTTP
-
-- `POST /v1/logs` e `POST /api/v2/logs` (drop-in compatível com Datadog Logs Intake):
-  - Aceita NDJSON (1 JSON por linha), JSON Array (`[{...}, {...}]`) ou objeto JSON único (`{...}`).
-  - Limite rígido de corpo via `DefaultBodyLimit` (padrão `4 MiB` -> `413 Payload Too Large`).
-  - Se a fila limitada de ingestão estiver cheia -> `429 Too Many Requests` + `Retry-After: 1` (*backpressure* explícito anti-OOM).
-  - Sucesso -> `202 Accepted` com JSON `{ "accepted_events": N, "malformed_lines": M }`.
-- `GET /healthz`: `200 OK` com status do proxy e profundidade da fila.
-- `GET /metrics`: `200 OK` (`text/plain; version=0.0.4`) em formato Prometheus expondo eventos, bytes, economia estimada em USD, spikes, rejeições por backpressure e erros de upstream.
-
-### Graceful Shutdown
-
-Ao receber `Ctrl+C` / `SIGTERM` (ou `CancellationToken` em testes):
-1. Para de aceitar novas conexões HTTP.
-2. Drena todos os lotes já enfileirados no `Reducer Actor`.
-3. Executa `reducer.flush_all()` para emitir os resumos pendentes.
-4. Aguarda o `Forwarder` enviar o último micro-batch ao upstream antes de encerrar.
-
----
-
-## Escopo do Milestone 4 — *Flight Recorder* Lossless (`archive`) + `siftlog replay`
-
-### Arquitetura Dual-Path (Hot Path Reduzido + Cold Path 100% Lossless)
-
-Enquanto o *hot path* reduz ~90–95% do volume enviado ao backend caro (Datadog/CloudWatch), o **Flight Recorder** preserva **100% dos logs brutos originais** em disco com compressão Gzip (~85–92% de compressão) e escrita atômica:
-
-```text
-archive_dir/
-├── manifest.jsonl                   # Índice com zone-maps (min/max ts, services, max_severity)
-├── seg-000001-1765230000000.jsonl.gz
-└── seg-000002-1765231200000.jsonl.gz
-```
-
-### Garantias de Engenharia e Segurança
-
-1. **Escrita Atômica:** cada segmento é gravado em `<nome>.tmp`, finalizado (`GzEncoder::finish` + `sync_all`) e promovido via `rename` antes de ser registrado no `manifest.jsonl` — zero segmento corrompido em crash ou `Ctrl+C`.
-2. ***Zone-Map / Segment Pruning*:** `siftlog replay` lê o `manifest.jsonl` primeiro e ignora segmentos inteiros cujo `[min_ts, max_ts]`, conjunto de `services` ou `max_severity` não possa casar com a consulta — sem descomprimir um único byte desses arquivos.
-3. **Proteção contra Path Traversal:** o leitor de manifesto rejeita qualquer `file_name` contendo `/`, `\` ou `..`.
-4. **Não-Bloqueio do Tokio:** no `siftlog proxy`, o arquivamento roda via canal dedicado (*cold path*) usando `tokio::task::spawn_blocking` para não travar worker threads assíncronas com compressão/disco.
-
-### Subcomando `siftlog replay`
-
-- `siftlog replay <ARCHIVE_DIR> [--service SVC] [--min-severity WARN] [--from-ms TS] [--to-ms TS] [--contains TEXT] [--limit N] [--output FILE | --to-url URL]`
-- Consulta local (`stdout`/`--output`) ou reidratação direta de um incidente para um endpoint HTTP (`--to-url`).
+- **Kubernetes (`deploy/k8s/`)**: bundle Kustomize validado com `kubectl kustomize deploy/k8s` — Namespace com Pod Security `restricted`, `ServiceAccount` sem automount, `Deployment` UID `10001` `readOnlyRootFilesystem: true`, `startupProbe`/`readinessProbe`/`livenessProbe`, `preStop`, `HPA`, `PDB`, `NetworkPolicy` anti-SSRF (bloqueio IMDS `169.254.169.254/32`), `ConfigMap`, template de `Secret` e `ServiceMonitor`.
+- **GitHub Actions (`.github/workflows/`)**:
+  - `ci.yml`: *fail-fast* (`fmt`, `clippy -D warnings`, validação Kustomize) -> testes workspace + benchmark smoke + `cargo-audit` (RustSec) -> build Docker com cache GHA + Trivy CVE scan + suíte E2E hardened de **26 cenários** (`./e2e/run-e2e.sh`).
+  - `release.yml`: acionado em tags `v*.*.*`, publica imagem multi-arch (`linux/amd64`, `linux/arm64`) no GHCR com SBOM e SLSA Build Provenance via OIDC (zero credenciais estáticas).
