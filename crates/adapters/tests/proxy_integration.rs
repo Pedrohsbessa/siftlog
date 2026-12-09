@@ -10,6 +10,7 @@ use siftlog_adapters::archive::{
     ArchiveConfig, ReplayQuery, RetentionPolicy, S3ArchiveConfig, load_manifest, replay_archive,
 };
 use siftlog_adapters::ndjson::DEFAULT_MAX_LINE_BYTES;
+use siftlog_adapters::policy_config::load_policy_file;
 use siftlog_adapters::proxy::auth::ApiKey;
 use siftlog_adapters::proxy::pipeline::UpstreamFormat;
 use siftlog_adapters::proxy::{InMemoryProxy, ProxyConfig, ProxyError, build_in_memory_proxy};
@@ -520,4 +521,139 @@ async fn enforces_archive_retention_in_proxy_and_rejects_s3_without_archive_dir(
     )
     .unwrap();
     assert_eq!(outcome.events_matched, 20);
+}
+
+async fn send_authed(
+    proxy: &InMemoryProxy,
+    method: &str,
+    uri: &str,
+    header_name: &str,
+    header_val: &str,
+    body: Body,
+) -> Response<Body> {
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header_name, header_val)
+        .body(body)
+        .unwrap();
+    proxy.router().unwrap().oneshot(req).await.unwrap()
+}
+
+#[tokio::test]
+async fn hot_reloads_per_service_policies_via_http_enforcing_auth_and_rejecting_bad_toml() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let cfg_path = dir.path().join("siftlog.toml");
+    std::fs::write(
+        &cfg_path,
+        "[services.payments]\nlow_signal_mode = \"passthrough\"\ndrop_attributes = [\"secret_blob\"]\n\
+         [services.noisy]\nlow_signal_mode = \"drop\"\nhigh_signal_min = \"warn\"\n",
+    )
+    .unwrap();
+
+    let proxy = build_in_memory_proxy(ProxyConfig {
+        api_key: ApiKey::new("admin-reload-key"),
+        policies: load_policy_file(&cfg_path).unwrap(),
+        policy_path: Some(cfg_path.clone()),
+        ..Default::default()
+    })
+    .unwrap();
+
+    // 1. 3 INFO de `payments` (passthrough + strip secret_blob) e 3 INFO de `noisy` (drop)
+    let mut batch = Vec::new();
+    for i in 0..3 {
+        batch.push(json!({"service": "payments", "level": "INFO", "message": format!("pay id={i}"), "secret_blob": "x"}));
+        batch.push(json!({"service": "noisy", "level": "INFO", "message": format!("ping id={i}")}));
+    }
+    let resp = send_authed(
+        &proxy,
+        "POST",
+        "/api/v2/logs",
+        "authorization",
+        "Bearer admin-reload-key",
+        Body::from(serde_json::to_vec(&batch).unwrap()),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+
+    // 2. POST /admin/reload sem API Key -> 401 Unauthorized (fail-closed)
+    assert_eq!(
+        send(&proxy, "POST", "/admin/reload", Body::empty())
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 3. TOML inválido (typo via deny_unknown_fields) -> 400 e mantém política antiga intacta
+    std::fs::write(
+        &cfg_path,
+        "[services.noisy]\nlow_signal_mod = \"passthrough\"\n",
+    )
+    .unwrap();
+    let bad = send_authed(
+        &proxy,
+        "POST",
+        "/admin/reload",
+        "dd-api-key",
+        "admin-reload-key",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    let drop_resp = send_authed(
+        &proxy,
+        "POST",
+        "/v1/logs",
+        "authorization",
+        "Bearer admin-reload-key",
+        Body::from(r#"{"service":"noisy","level":"INFO","message":"still dropped"}"#),
+    )
+    .await;
+    assert_eq!(drop_resp.status(), StatusCode::ACCEPTED);
+
+    // 4. TOML válido muda `noisy` para passthrough -> 200 OK com generation=2
+    std::fs::write(
+        &cfg_path,
+        "[services.payments]\nlow_signal_mode = \"passthrough\"\ndrop_attributes = [\"secret_blob\"]\n\
+         [services.noisy]\nlow_signal_mode = \"passthrough\"\n",
+    )
+    .unwrap();
+    let ok = send_authed(
+        &proxy,
+        "POST",
+        "/admin/reload",
+        "authorization",
+        "Bearer admin-reload-key",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(ok.status(), StatusCode::OK);
+    let ack: Value =
+        serde_json::from_slice(&ok.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(ack["generation"], 2);
+    assert_eq!(ack["services"], 2);
+
+    // 5. Agora 2 INFO de `noisy` passam direto sem reiniciar o proxy!
+    let pass_resp = send_authed(
+        &proxy,
+        "POST",
+        "/v1/logs",
+        "authorization",
+        "Bearer admin-reload-key",
+        Body::from("{\"service\":\"noisy\",\"level\":\"INFO\",\"message\":\"now passing 1\"}\n{\"service\":\"noisy\",\"level\":\"INFO\",\"message\":\"now passing 2\"}"),
+    )
+    .await;
+    assert_eq!(pass_resp.status(), StatusCode::ACCEPTED);
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let snap = proxy.metrics().snapshot();
+    assert_eq!(snap.dropped_by_policy, 4);
+    assert_eq!(snap.policy_reloads, 1);
+    assert_eq!(snap.policy_reload_errors, 1);
+
+    let (batches, _) = proxy.shutdown().await;
+    let items = decode_batches(&batches);
+    assert_eq!(items.len(), 5);
+    assert!(items.iter().all(|v| v.get("secret_blob").is_none()));
 }

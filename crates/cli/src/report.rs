@@ -212,9 +212,17 @@ pub fn render_filter_summary(
         event_red,
         byte_red,
     );
+    let policy_drop_note = if stats.dropped_by_policy > 0 {
+        format!(
+            " | {} descartados por política",
+            format_u64(stats.dropped_by_policy)
+        )
+    } else {
+        String::new()
+    };
     let _ = writeln!(
         out,
-        "  Detalhes : {} pass-through | {} agregados -> {} resumos | {} descartados por spike",
+        "  Detalhes : {} pass-through | {} agregados -> {} resumos | {} descartados por spike{policy_drop_note}",
         format_u64(stats.passed_through),
         format_u64(stats.aggregated_events),
         format_u64(stats.emitted_summaries),
@@ -248,29 +256,34 @@ pub fn render_filter_summary(
         );
     }
 
-    if !alerts.is_empty() {
-        let _ = writeln!(out);
-        let _ = writeln!(out, "Alertas de Spike Circuit Breaker ({}):", alerts.len());
-        for alert in alerts.iter().take(10) {
-            let reason = match alert.reason {
-                SpikeReason::HardCapExceeded { cap } => format!("hard_cap>{cap}"),
-                SpikeReason::AnomalyMultiplier { multiplier } => {
-                    format!("ewma>{multiplier:.1}x (base={:.1})", alert.baseline_ewma)
-                }
-            };
-            let _ = writeln!(
-                out,
-                "  [SPIKE] {:<16} {:<5} count={} ({}) -> {}",
-                truncate(&alert.service, 16),
-                alert.severity.as_str(),
-                alert.count_in_bucket,
-                reason,
-                truncate(&alert.template, 56),
-            );
-        }
-    }
+    write_spike_alerts(&mut out, alerts);
 
     out
+}
+
+fn write_spike_alerts(out: &mut String, alerts: &[SpikeAlert]) {
+    if alerts.is_empty() {
+        return;
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(out, "Alertas de Spike Circuit Breaker ({}):", alerts.len());
+    for alert in alerts.iter().take(10) {
+        let reason = match alert.reason {
+            SpikeReason::HardCapExceeded { cap } => format!("hard_cap>{cap}"),
+            SpikeReason::AnomalyMultiplier { multiplier } => {
+                format!("ewma>{multiplier:.1}x (base={:.1})", alert.baseline_ewma)
+            }
+        };
+        let _ = writeln!(
+            out,
+            "  [SPIKE] {:<16} {:<5} count={} ({}) -> {}",
+            truncate(&alert.service, 16),
+            alert.severity.as_str(),
+            alert.count_in_bucket,
+            reason,
+            truncate(&alert.template, 56),
+        );
+    }
 }
 
 /// Renderiza o resumo de consulta/reidratação do comando `siftlog replay` para `stderr`.

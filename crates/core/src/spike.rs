@@ -172,7 +172,25 @@ impl SpikeGuard {
         template_id: TemplateId,
         now_ms: i64,
     ) -> SpikeDecision {
-        let config = self.config;
+        self.observe_with_overrides(service, template_id, now_ms, None, None)
+    }
+
+    /// Observa um evento permitindo sobrescrever `hard_cap` e `spike_multiplier` por serviço.
+    pub fn observe_with_overrides(
+        &mut self,
+        service: &str,
+        template_id: TemplateId,
+        now_ms: i64,
+        hard_cap_override: Option<u64>,
+        multiplier_override: Option<f64>,
+    ) -> SpikeDecision {
+        let mut config = self.config;
+        if let Some(cap) = hard_cap_override.filter(|&c| c > 0) {
+            config.hard_cap_per_bucket = cap;
+        }
+        if let Some(mult) = multiplier_override.filter(|m| m.is_finite() && *m > 1.0) {
+            config.spike_multiplier = mult;
+        }
         let bucket_id = now_ms.div_euclid(config.bucket_ms);
         let Some(state) = self.get_or_insert_state(service, template_id, bucket_id) else {
             return SpikeDecision::Allow;
@@ -482,5 +500,38 @@ mod tests {
             }
         }
         assert_eq!(alerts_b8, 1);
+    }
+
+    #[test]
+    fn honors_per_service_hard_cap_overrides_independently() {
+        let mut guard = SpikeGuard::new(SpikeConfig {
+            bucket_ms: 10_000,
+            hard_cap_per_bucket: 100,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let id = TemplateId(3);
+        // svc-strict com hard_cap=2 dispara no 3º evento
+        assert_eq!(
+            guard.observe_with_overrides("svc-strict", id, 10_000, Some(2), None),
+            SpikeDecision::Allow
+        );
+        assert_eq!(
+            guard.observe_with_overrides("svc-strict", id, 10_010, Some(2), None),
+            SpikeDecision::Allow
+        );
+        assert!(matches!(
+            guard.observe_with_overrides("svc-strict", id, 10_020, Some(2), None),
+            SpikeDecision::Sampled { trip: Some(_) }
+        ));
+
+        // svc-relaxed com hard_cap=10 continua Allow no 3º evento
+        for i in 0..5 {
+            assert_eq!(
+                guard.observe_with_overrides("svc-relaxed", id, 10_000 + i * 10, Some(10), None),
+                SpikeDecision::Allow
+            );
+        }
     }
 }

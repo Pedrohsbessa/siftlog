@@ -19,11 +19,12 @@ use tokio::sync::mpsc::error::TrySendError;
 use crate::ndjson::map_to_log_event_light;
 use crate::proxy::auth::{ApiKey, extract_api_key};
 use crate::proxy::metrics::ProxyMetrics;
-use crate::proxy::pipeline::{IncomingRecord, IngestBatch};
+use crate::proxy::pipeline::{IncomingRecord, IngestBatch, PolicyReloader};
 
 #[derive(Clone)]
 pub(crate) struct HttpState {
     pub ingest_tx: mpsc::Sender<IngestBatch>,
+    pub reloader: PolicyReloader,
     pub queue_capacity: usize,
     pub max_line_bytes: usize,
     pub max_decompressed_bytes: usize,
@@ -51,17 +52,31 @@ struct HealthBody {
     queue_available_permits: usize,
 }
 
+#[derive(Serialize)]
+struct ReloadAck {
+    status: &'static str,
+    generation: u64,
+    services: usize,
+}
+
+#[derive(Serialize)]
+struct DynamicErrorBody {
+    error: &'static str,
+    message: String,
+}
+
 pub(crate) fn build_router(state: HttpState, max_body_bytes: usize) -> Router {
-    let ingest_routes = Router::new()
+    let protected_routes = Router::new()
         .route("/v1/logs", post(ingest_logs))
         .route("/api/v2/logs", post(ingest_logs))
+        .route("/admin/reload", post(reload_policy))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_api_key,
         ));
 
     Router::new()
-        .merge(ingest_routes)
+        .merge(protected_routes)
         .route("/healthz", get(healthz))
         .route("/metrics", get(prometheus_metrics))
         .layer(DefaultBodyLimit::max(max_body_bytes))
@@ -111,6 +126,28 @@ async fn prometheus_metrics(State(state): State<HttpState>) -> Response {
         HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
     );
     response
+}
+
+async fn reload_policy(State(state): State<HttpState>) -> Response {
+    match state.reloader.reload_from_disk().await {
+        Ok(outcome) => (
+            StatusCode::OK,
+            axum::Json(ReloadAck {
+                status: "reloaded",
+                generation: outcome.generation,
+                services: outcome.services_count,
+            }),
+        )
+            .into_response(),
+        Err(message) => (
+            StatusCode::BAD_REQUEST,
+            axum::Json(DynamicErrorBody {
+                error: "reload_failed",
+                message,
+            }),
+        )
+            .into_response(),
+    }
 }
 
 async fn ingest_logs(State(state): State<HttpState>, headers: HeaderMap, body: Bytes) -> Response {
@@ -335,6 +372,7 @@ mod tests {
     #[tokio::test]
     async fn returns_429_with_retry_after_when_queue_is_full() {
         let (tx, _rx) = mpsc::channel(1);
+        let (ctrl_tx, _ctrl_rx) = mpsc::channel(4);
         // Preenche a fila de capacidade 1 antes da requisição HTTP
         tx.try_send(Vec::new()).unwrap();
 
@@ -342,6 +380,7 @@ mod tests {
         let app = build_router(
             HttpState {
                 ingest_tx: tx,
+                reloader: PolicyReloader::new(None, ctrl_tx, Arc::clone(&metrics)),
                 queue_capacity: 1,
                 max_line_bytes: 1024,
                 max_decompressed_bytes: 16 * 1024,

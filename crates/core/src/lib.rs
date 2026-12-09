@@ -5,6 +5,7 @@
 pub mod analyzer;
 pub mod drain;
 pub mod model;
+pub mod policy;
 pub mod ports;
 pub mod pricing;
 pub mod reducer;

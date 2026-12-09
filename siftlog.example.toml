@@ -1,0 +1,34 @@
+# Exemplo de configuração declarativa por serviço do siftlog.
+# Uso: siftlog proxy --config ./siftlog.toml ...
+# Hot-reload sem restart: POST /admin/reload (com API Key) ou `kill -HUP <pid>`.
+
+[defaults]
+# Janela de agregação padrão em segundos (ou use `window_ms` para sub-segundo)
+window_secs = 60
+# Limite absoluto do Spike Circuit Breaker por bucket
+spike_cap = 500
+# Multiplicador EWMA para anomalias adaptativas
+spike_multiplier = 6.0
+# Severidade mínima tratada como high-signal (trace | debug | info | warn | error | fatal)
+high_signal_min = "warn"
+# Modo padrão para logs abaixo de high_signal_min (aggregate | passthrough | drop)
+low_signal_mode = "aggregate"
+# Atributos JSON de topo removidos no hot path (preservados no Flight Recorder)
+drop_attributes = ["docker_labels"]
+
+# Serviço crítico de pagamentos: modo diagnóstico 100% pass-through durante incidente
+[services.payments-api]
+low_signal_mode = "passthrough"
+spike_cap = 2000
+
+# Serviço ruidoso de healthcheck/cron: descarta INFO/DEBUG no hot path (0 custo no upstream)
+[services.noisy-healthcheck]
+low_signal_mode = "drop"
+high_signal_min = "warn"
+drop_attributes = ["captured_headers"]
+
+# Serviço com janela curta e corte específico de atributos
+[services.saker-runner]
+window_secs = 15
+spike_cap = 250
+drop_attributes = ["captured_headers"]

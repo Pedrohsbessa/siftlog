@@ -75,6 +75,8 @@ services:
       - "siftlog-archive"
       - --archive-s3-prefix
       - "e2e"
+      - --config
+      - "/etc/siftlog/siftlog.toml"
       - --window-secs
       - "2"
       - --spike-bucket-secs
@@ -93,6 +95,7 @@ services:
       - "datadog"
     volumes:
       - siftlog_archive:/var/lib/siftlog/archive
+      - ./.runtime-config:/etc/siftlog:ro
     ports:
       - "127.0.0.1:18080:8080"
     depends_on:

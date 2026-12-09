@@ -3,3 +3,4 @@
 *.jsonl
 *.parquet
 .DS_Store
+e2e/.runtime-config/

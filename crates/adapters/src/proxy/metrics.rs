@@ -13,6 +13,7 @@ pub struct ProxyMetrics {
     pub aggregated_events: AtomicU64,
     pub emitted_summaries: AtomicU64,
     pub dropped_by_spike: AtomicU64,
+    pub dropped_by_policy: AtomicU64,
     pub spike_alerts: AtomicU64,
     pub malformed_lines: AtomicU64,
     pub backpressure_rejections: AtomicU64,
@@ -23,6 +24,8 @@ pub struct ProxyMetrics {
     pub archive_evicted_segments: AtomicU64,
     pub archive_s3_uploads: AtomicU64,
     pub archive_s3_errors: AtomicU64,
+    pub policy_reloads: AtomicU64,
+    pub policy_reload_errors: AtomicU64,
 }
 
 /// Snapshot imutável das métricas do proxy.
@@ -35,6 +38,7 @@ pub struct MetricsSnapshot {
     pub aggregated_events: u64,
     pub emitted_summaries: u64,
     pub dropped_by_spike: u64,
+    pub dropped_by_policy: u64,
     pub spike_alerts: u64,
     pub malformed_lines: u64,
     pub backpressure_rejections: u64,
@@ -45,6 +49,8 @@ pub struct MetricsSnapshot {
     pub archive_evicted_segments: u64,
     pub archive_s3_uploads: u64,
     pub archive_s3_errors: u64,
+    pub policy_reloads: u64,
+    pub policy_reload_errors: u64,
 }
 
 impl MetricsSnapshot {
@@ -73,6 +79,7 @@ impl ProxyMetrics {
             aggregated_events: self.aggregated_events.load(Ordering::Relaxed),
             emitted_summaries: self.emitted_summaries.load(Ordering::Relaxed),
             dropped_by_spike: self.dropped_by_spike.load(Ordering::Relaxed),
+            dropped_by_policy: self.dropped_by_policy.load(Ordering::Relaxed),
             spike_alerts: self.spike_alerts.load(Ordering::Relaxed),
             malformed_lines: self.malformed_lines.load(Ordering::Relaxed),
             backpressure_rejections: self.backpressure_rejections.load(Ordering::Relaxed),
@@ -83,6 +90,8 @@ impl ProxyMetrics {
             archive_evicted_segments: self.archive_evicted_segments.load(Ordering::Relaxed),
             archive_s3_uploads: self.archive_s3_uploads.load(Ordering::Relaxed),
             archive_s3_errors: self.archive_s3_errors.load(Ordering::Relaxed),
+            policy_reloads: self.policy_reloads.load(Ordering::Relaxed),
+            policy_reload_errors: self.policy_reload_errors.load(Ordering::Relaxed),
         }
     }
 
@@ -92,8 +101,11 @@ impl ProxyMetrics {
         let savings = s.estimated_savings_usd(pricing);
         let ratio = s.byte_reduction_ratio();
 
-        let mut out = String::with_capacity(2560);
-        for (name, help, val) in counter_entries(s) {
+        let mut out = String::with_capacity(3072);
+        for (name, help, val) in pipeline_counters(s) {
+            write_counter(&mut out, name, help, val);
+        }
+        for (name, help, val) in archive_and_policy_counters(s) {
             write_counter(&mut out, name, help, val);
         }
 
@@ -116,7 +128,7 @@ impl ProxyMetrics {
     }
 }
 
-const fn counter_entries(s: MetricsSnapshot) -> [(&'static str, &'static str, u64); 17] {
+const fn pipeline_counters(s: MetricsSnapshot) -> [(&'static str, &'static str, u64); 13] {
     [
         (
             "siftlog_input_events_total",
@@ -154,6 +166,11 @@ const fn counter_entries(s: MetricsSnapshot) -> [(&'static str, &'static str, u6
             s.dropped_by_spike,
         ),
         (
+            "siftlog_dropped_by_policy_total",
+            "Total de eventos descartados no hot path por politica declarativa de servico.",
+            s.dropped_by_policy,
+        ),
+        (
             "siftlog_spike_alerts_total",
             "Total de alertas emitidos pelo Spike Circuit Breaker.",
             s.spike_alerts,
@@ -178,6 +195,11 @@ const fn counter_entries(s: MetricsSnapshot) -> [(&'static str, &'static str, u6
             "Total de requisicoes de ingestao rejeitadas com HTTP 401.",
             s.auth_failures,
         ),
+    ]
+}
+
+const fn archive_and_policy_counters(s: MetricsSnapshot) -> [(&'static str, &'static str, u64); 7] {
+    [
         (
             "siftlog_archive_events_total",
             "Total de eventos brutos gravados no Flight Recorder lossless.",
@@ -202,6 +224,16 @@ const fn counter_entries(s: MetricsSnapshot) -> [(&'static str, &'static str, u6
             "siftlog_archive_s3_errors_total",
             "Total de falhas ao enviar segmentos ou manifesto para armazenamento S3.",
             s.archive_s3_errors,
+        ),
+        (
+            "siftlog_policy_reloads_total",
+            "Total de hot-reloads de politica aplicados com sucesso sem restart.",
+            s.policy_reloads,
+        ),
+        (
+            "siftlog_policy_reload_errors_total",
+            "Total de tentativas de hot-reload rejeitadas (politica anterior mantida).",
+            s.policy_reload_errors,
         ),
     ]
 }

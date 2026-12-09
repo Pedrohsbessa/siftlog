@@ -24,6 +24,11 @@ MINIO_BUCKET = "siftlog-archive"
 MINIO_ACCESS_KEY = "siftlogadmin"
 MINIO_SECRET_KEY = "siftlogminiosecret"
 API_KEY = "siftlog-e2e-secret-2026"
+RUNTIME_POLICY_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    ".runtime-config",
+    "siftlog.toml",
+)
 SAKER_SAMPLE = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
     "samples",
@@ -918,14 +923,138 @@ def s22():
     )
 
 
+# ==============================================================================
+# BLOCO 9 — POLÍTICAS DECLARATIVAS (siftlog.toml) & HOT-RELOAD SEM RESTART (GAP 3)
+# ==============================================================================
+
+
+@scenario(23, "Políticas por serviço (siftlog.toml): PassThrough vs Drop no hot path")
+def s23():
+    sink_reset()
+    auth = {"Authorization": f"Bearer {API_KEY}", "Content-Type": "application/json"}
+    batch = []
+    for i in range(5):
+        batch.append(
+            {
+                "service": "policy-passthrough",
+                "level": "INFO",
+                "message": f"payment trace step={i}",
+                "docker_labels": {"env": "prod"},
+            }
+        )
+        batch.append(
+            {
+                "service": "policy-drop",
+                "level": "INFO",
+                "message": f"noisy healthcheck seq={i}",
+            }
+        )
+    batch.append(
+        {
+            "service": "policy-drop",
+            "level": "WARN",
+            "message": "healthcheck degraded must survive drop policy",
+        }
+    )
+
+    st, _, _ = req(f"{PROXY_URL}/api/v2/logs", method="POST", data=json.dumps(batch), headers=auth)
+    assert st == 202, f"expected 202, got {st}"
+    time.sleep(0.8)
+
+    stats = get_json(f"{SINK_URL}/stats")
+    m = get_metrics(PROXY_URL)
+    # 5 passthrough INFO + 1 policy-drop WARN = 6 registros entregues; 5 policy-drop INFO descartados!
+    assert stats["intake_records"] == 6, f"expected 6 records (5 pass + 1 warn), got {stats}"
+    assert stats["bloated_leaks"] == 0, f"docker_labels leaked: {stats}"
+    assert int(m["siftlog_dropped_by_policy_total"]) >= 5, f"expected >=5 policy drops, got {m}"
+    return f"passthrough=5/5, drop_info=5 descartados, warn=1 preservado, leaks=0"
+
+
+def write_policy_atomic(content):
+    tmp_path = f"{RUNTIME_POLICY_PATH}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        f.write(content)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp_path, RUNTIME_POLICY_PATH)
+    # Garante expiração do cache de dentry/attr (1s) do VirtioFS no Docker Desktop macOS
+    time.sleep(1.2)
+
+
+@scenario(24, "Hot-Reload sem restart: /admin/reload (401/400/200) + SIGHUP real (docker kill -s HUP)")
+def s24():
+    auth = {"Authorization": f"Bearer {API_KEY}"}
+
+    # 1. Fail-closed: /admin/reload sem API Key -> 401
+    st_unauth, _, _ = req(f"{PROXY_URL}/admin/reload", method="POST")
+    assert st_unauth == 401, f"expected 401 on unauth reload, got {st_unauth}"
+
+    # 2. TOML inválido (campo desconhecido) -> 400 e preserva política anterior!
+    write_policy_atomic('[services.policy-drop]\nlow_signal_mod = "passthrough"\n')
+    st_bad, _, body_bad = req(f"{PROXY_URL}/admin/reload", method="POST", headers=auth)
+    assert st_bad == 400, f"expected 400 on invalid TOML reload, got {st_bad}"
+    assert b"low_signal_mod" in body_bad, f"expected unknown field error, got {body_bad}"
+    assert get_metrics(PROXY_URL)["siftlog_policy_reload_errors_total"] >= 1
+
+    # 3. Reload HTTP válido: muda `policy-drop` para `passthrough` sem reiniciar!
+    write_policy_atomic(
+        '[services.policy-passthrough]\nlow_signal_mode = "passthrough"\n'
+        '[services.policy-drop]\nlow_signal_mode = "passthrough"\n'
+    )
+    st_ok, _, body_ok = req(f"{PROXY_URL}/admin/reload", method="POST", headers=auth)
+    assert st_ok == 200, f"expected 200 on valid reload, got {st_ok}: {body_ok}"
+    ack = json.loads(body_ok)
+    assert ack["generation"] == 2 and ack["services"] == 2
+
+    sink_reset()
+    lines = "\n".join(
+        json.dumps({"service": "policy-drop", "level": "INFO", "message": f"post-http-reload {i}"})
+        for i in range(3)
+    )
+    st_ing, _, _ = req(f"{PROXY_URL}/v1/logs", method="POST", data=lines, headers=auth)
+    assert st_ing == 202
+    time.sleep(0.8)
+    assert get_json(f"{SINK_URL}/stats")["intake_records"] == 3, "policy-drop did not switch to passthrough!"
+
+    # 4. Hot-reload via SIGHUP real (docker kill -s HUP) revertendo `policy-drop` -> `drop`!
+    before_drops = int(get_metrics(PROXY_URL)["siftlog_dropped_by_policy_total"])
+    write_policy_atomic(
+        '[services.policy-passthrough]\nlow_signal_mode = "passthrough"\n'
+        '[services.policy-drop]\nlow_signal_mode = "drop"\nhigh_signal_min = "warn"\n'
+    )
+    code, _, err = run_cmd(["docker", "kill", "-s", "HUP", "siftlog-e2e-proxy"])
+    assert code == 0, f"docker kill -s HUP failed: {err}"
+    time.sleep(0.4)
+
+    m_after_hup = get_metrics(PROXY_URL)
+    assert int(m_after_hup["siftlog_policy_reloads_total"]) >= 2, f"SIGHUP did not reload: {m_after_hup}"
+
+    lines2 = "\n".join(
+        json.dumps({"service": "policy-drop", "level": "INFO", "message": f"post-sighup-drop {i}"})
+        for i in range(3)
+    )
+    st_ing2, _, _ = req(f"{PROXY_URL}/v1/logs", method="POST", data=lines2, headers=auth)
+    assert st_ing2 == 202
+    time.sleep(0.4)
+    after_drops = int(get_metrics(PROXY_URL)["siftlog_dropped_by_policy_total"])
+    assert after_drops == before_drops + 3, f"SIGHUP drop policy not active: {before_drops} -> {after_drops}"
+
+    _, restart_count, _ = run_cmd(
+        ["docker", "inspect", "-f", "{{.RestartCount}}", "siftlog-e2e-proxy"]
+    )
+    assert restart_count.strip() == "0", f"container restarted unexpectedly: {restart_count}"
+    return "401/400/200(gen=2) + SIGHUP(gen=3) aplicados ao vivo com 0 restarts"
+
+
 def main():
     print("==========================================================================")
-    print("  siftlog — Suíte Ostensiva E2E, Stress, Segurança, Caos & S3 (22 Cenários)")
+    print("  siftlog — Suíte Ostensiva E2E, Stress, Segurança, Caos & S3 (24 Cenários)")
     print("==========================================================================")
     ensure_minio_bucket()
     scenarios = [
         s01, s02, s03, s04, s05, s06,
         s19, s20,
+        s23, s24,
         s07, s08, s09,
         s10, s11,
         s12, s13, s14,

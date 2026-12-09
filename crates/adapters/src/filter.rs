@@ -1,7 +1,7 @@
-use std::collections::HashSet;
 use std::io::{self, BufRead, Write};
 
 use serde::Serialize;
+use siftlog_core::policy::PolicySet;
 use siftlog_core::ports::{AggregatedSummary, AlertNotifier, ManualClock};
 use siftlog_core::reducer::{EventDecision, LogReducer, ReducerConfig, ReducerError, ReducerStats};
 use thiserror::Error;
@@ -30,6 +30,8 @@ pub struct FilterOptions {
     pub max_line_bytes: usize,
     /// Chaves JSON de topo a remover de eventos pass-through (ex.: `kubernetes`, `captured_headers`).
     pub drop_attributes: Vec<String>,
+    /// Políticas declarativas opcionais por serviço (`siftlog.toml`).
+    pub policies: PolicySet,
     /// Diretório opcional do *Flight Recorder* para arquivar 100% dos logs brutos comprimidos.
     pub archive: Option<ArchiveConfig>,
 }
@@ -70,12 +72,15 @@ where
     W: Write,
     N: AlertNotifier,
 {
-    let mut reducer = LogReducer::new(options.reducer, ManualClock::new(0))?;
+    let mut reducer = LogReducer::with_policies(
+        options.reducer,
+        options.policies.clone(),
+        ManualClock::new(0),
+    )?;
     let mut recorder = match &options.archive {
         Some(cfg) => Some(FlightRecorder::open(cfg.clone())?),
         None => None,
     };
-    let drop_set: HashSet<&str> = options.drop_attributes.iter().map(String::as_str).collect();
 
     let mut clock_initialized = false;
     let mut output_bytes = 0_u64;
@@ -112,13 +117,15 @@ where
             }
 
             if matches!(decision, EventDecision::PassThrough { .. }) {
-                if drop_set.is_empty() {
-                    writer.write_all(line.as_bytes())?;
-                    writer.write_all(b"\n")?;
-                    output_bytes += (line.len() + 1) as u64;
-                } else {
-                    for key in &drop_set {
-                        if map.remove(*key).is_some() {
+                if reducer
+                    .policies()
+                    .has_drop_attributes_for(&event.service, &options.drop_attributes)
+                {
+                    for key in reducer
+                        .policies()
+                        .drop_attributes_for(&event.service, &options.drop_attributes)
+                    {
+                        if map.remove(key).is_some() {
                             dropped_attribute_hits += 1;
                         }
                     }
@@ -126,6 +133,10 @@ where
                     writer.write_all(&encoded)?;
                     writer.write_all(b"\n")?;
                     output_bytes += (encoded.len() + 1) as u64;
+                } else {
+                    writer.write_all(line.as_bytes())?;
+                    writer.write_all(b"\n")?;
+                    output_bytes += (line.len() + 1) as u64;
                 }
             }
 
@@ -229,6 +240,7 @@ mod tests {
             },
             max_line_bytes: DEFAULT_MAX_LINE_BYTES,
             drop_attributes: vec!["docker_labels".to_owned()],
+            policies: PolicySet::default(),
             archive: None,
         };
 

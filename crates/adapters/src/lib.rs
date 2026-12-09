@@ -6,4 +6,5 @@ pub mod archive;
 pub mod filter;
 pub mod generator;
 pub mod ndjson;
+pub mod policy_config;
 pub mod proxy;

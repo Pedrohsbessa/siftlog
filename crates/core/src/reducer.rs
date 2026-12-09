@@ -4,6 +4,7 @@ use thiserror::Error;
 
 use crate::drain::{DrainConfig, DrainEngine, DrainError, TemplateCluster};
 use crate::model::{LogEvent, Severity, TemplateId};
+use crate::policy::{LowSignalMode, PolicyError, PolicySet};
 use crate::ports::{AggregatedSummary, AlertNotifier, Clock, SpikeAlert};
 use crate::spike::{SpikeConfig, SpikeDecision, SpikeError, SpikeGuard};
 
@@ -16,6 +17,8 @@ pub enum ReducerError {
     Drain(#[from] DrainError),
     #[error(transparent)]
     Spike(#[from] SpikeError),
+    #[error(transparent)]
+    Policy(#[from] PolicyError),
     #[error("window_ms deve ser >= {MIN_WINDOW_MS} ms, recebido {0}")]
     InvalidWindowMs(i64),
     #[error("max_active_windows deve ser >= 1")]
@@ -52,6 +55,7 @@ pub enum PassReason {
     SpikeSampled,
     Overflow,
     WindowCapacityExceeded,
+    PolicyPassThrough,
 }
 
 /// Decisão aplicada a um `LogEvent` individual.
@@ -67,6 +71,9 @@ pub enum EventDecision {
     DroppedBySpike {
         template_id: TemplateId,
     },
+    DroppedByPolicy {
+        template_id: TemplateId,
+    },
 }
 
 /// Métricas acumuladas pelo `LogReducer`.
@@ -78,6 +85,7 @@ pub struct ReducerStats {
     pub aggregated_events: u64,
     pub emitted_summaries: u64,
     pub dropped_by_spike: u64,
+    pub dropped_by_policy: u64,
     pub spike_alerts: u64,
 }
 
@@ -103,6 +111,7 @@ struct ActiveWindow {
 pub struct LogReducer<C: Clock> {
     clock: C,
     config: ReducerConfig,
+    policies: PolicySet,
     drain: DrainEngine,
     spike_guard: SpikeGuard,
     windows_by_service: HashMap<String, HashMap<TemplateId, ActiveWindow>>,
@@ -113,12 +122,21 @@ pub struct LogReducer<C: Clock> {
 
 impl<C: Clock> LogReducer<C> {
     pub fn new(config: ReducerConfig, clock: C) -> Result<Self, ReducerError> {
+        Self::with_policies(config, PolicySet::default(), clock)
+    }
+
+    pub fn with_policies(
+        config: ReducerConfig,
+        policies: PolicySet,
+        clock: C,
+    ) -> Result<Self, ReducerError> {
         if config.window_ms < MIN_WINDOW_MS {
             return Err(ReducerError::InvalidWindowMs(config.window_ms));
         }
         if config.max_active_windows == 0 {
             return Err(ReducerError::InvalidMaxActiveWindows);
         }
+        policies.validate()?;
         let drain = DrainEngine::new(config.drain)?;
         let spike_guard = SpikeGuard::new(config.spike)?;
         let initial_ms = clock.now_ms();
@@ -126,6 +144,7 @@ impl<C: Clock> LogReducer<C> {
         Ok(Self {
             clock,
             config,
+            policies,
             drain,
             spike_guard,
             windows_by_service: HashMap::new(),
@@ -133,6 +152,17 @@ impl<C: Clock> LogReducer<C> {
             last_sweep_ms: initial_ms,
             stats: ReducerStats::default(),
         })
+    }
+
+    /// Atualiza atomicamente as políticas por serviço (hot-reload) sem perder clusters ou janelas abertas.
+    pub fn apply_policies(&mut self, policies: PolicySet) -> Result<(), PolicyError> {
+        policies.validate()?;
+        self.policies = policies;
+        Ok(())
+    }
+
+    pub const fn policies(&self) -> &PolicySet {
+        &self.policies
     }
 
     pub const fn clock(&self) -> &C {
@@ -157,11 +187,19 @@ impl<C: Clock> LogReducer<C> {
         self.stats.input_events += 1;
         self.stats.input_bytes += bytes;
 
-        let mut flushed = if now_ms.saturating_sub(self.last_sweep_ms) >= self.config.window_ms {
+        let sweep_cadence = self.policies.min_window_ms(self.config.window_ms);
+        let mut flushed = if now_ms.saturating_sub(self.last_sweep_ms) >= sweep_cadence {
             self.flush_expired()
         } else {
             Vec::new()
         };
+
+        let policy = self.policies.resolve(
+            &event.service,
+            self.config.window_ms,
+            self.config.spike.hard_cap_per_bucket,
+            self.config.spike.spike_multiplier,
+        );
 
         let matched = self.drain.ingest_message(&event.message);
         if matched.is_overflow {
@@ -175,9 +213,13 @@ impl<C: Clock> LogReducer<C> {
             );
         }
 
-        let spike_decision = self
-            .spike_guard
-            .observe(&event.service, matched.template_id, now_ms);
+        let spike_decision = self.spike_guard.observe_with_overrides(
+            &event.service,
+            matched.template_id,
+            now_ms,
+            Some(policy.spike_hard_cap),
+            Some(policy.spike_multiplier),
+        );
 
         if let SpikeDecision::Sampled {
             trip: Some(trip_info),
@@ -197,38 +239,34 @@ impl<C: Clock> LogReducer<C> {
             });
         }
 
-        if event.severity.is_high_signal() {
-            return match spike_decision {
-                SpikeDecision::Allow => {
-                    self.stats.passed_through += 1;
-                    (
-                        EventDecision::PassThrough {
-                            template_id: matched.template_id,
-                            reason: PassReason::HighSignal,
-                        },
-                        flushed,
-                    )
-                }
-                SpikeDecision::Sampled { .. } => {
-                    self.stats.passed_through += 1;
-                    (
-                        EventDecision::PassThrough {
-                            template_id: matched.template_id,
-                            reason: PassReason::SpikeSampled,
-                        },
-                        flushed,
-                    )
-                }
-                SpikeDecision::Drop => {
-                    self.stats.dropped_by_spike += 1;
-                    (
-                        EventDecision::DroppedBySpike {
-                            template_id: matched.template_id,
-                        },
-                        flushed,
-                    )
-                }
-            };
+        if event.severity >= policy.high_signal_min {
+            return (
+                self.decide_high_signal(matched.template_id, spike_decision),
+                flushed,
+            );
+        }
+
+        match policy.low_signal_mode {
+            LowSignalMode::Drop => {
+                self.stats.dropped_by_policy += 1;
+                return (
+                    EventDecision::DroppedByPolicy {
+                        template_id: matched.template_id,
+                    },
+                    flushed,
+                );
+            }
+            LowSignalMode::PassThrough => {
+                self.stats.passed_through += 1;
+                return (
+                    EventDecision::PassThrough {
+                        template_id: matched.template_id,
+                        reason: PassReason::PolicyPassThrough,
+                    },
+                    flushed,
+                );
+            }
+            LowSignalMode::Aggregate => {}
         }
 
         if matched.is_new {
@@ -242,18 +280,30 @@ impl<C: Clock> LogReducer<C> {
             );
         }
 
-        let decision = self.aggregate_event(event, matched.template_id, now_ms, &mut flushed);
+        let decision = self.aggregate_event(
+            event,
+            matched.template_id,
+            now_ms,
+            policy.window_ms,
+            &mut flushed,
+        );
         (decision, flushed)
     }
 
-    /// Emite todas as janelas já expiradas segundo `self.clock.now_ms()`.
+    /// Emite todas as janelas já expiradas segundo `self.clock.now_ms()` e a janela efetiva de cada serviço.
     pub fn flush_expired(&mut self) -> Vec<AggregatedSummary> {
         let now_ms = self.clock.now_ms();
         self.last_sweep_ms = now_ms;
-        let window_ms = self.config.window_ms;
+        let base_window = self.config.window_ms;
+        let base_cap = self.config.spike.hard_cap_per_bucket;
+        let base_mult = self.config.spike.spike_multiplier;
 
         let mut expired = Vec::new();
         for (service, templates) in &mut self.windows_by_service {
+            let window_ms = self
+                .policies
+                .resolve(service, base_window, base_cap, base_mult)
+                .window_ms;
             let expired_ids: Vec<TemplateId> = templates
                 .iter()
                 .filter(|(_, w)| now_ms.saturating_sub(w.first_seen_ms) >= window_ms)
@@ -293,10 +343,10 @@ impl<C: Clock> LogReducer<C> {
         event: &LogEvent,
         template_id: TemplateId,
         now_ms: i64,
+        window_ms: i64,
         flushed: &mut Vec<AggregatedSummary>,
     ) -> EventDecision {
         let bytes = event.raw_bytes as u64;
-        let window_ms = self.config.window_ms;
 
         // Se já existe janela para esta chave, atualiza ou fecha se expirada.
         if let Some(templates) = self.windows_by_service.get_mut(&event.service)
@@ -349,6 +399,33 @@ impl<C: Clock> LogReducer<C> {
         self.active_window_count += 1;
         self.stats.aggregated_events += 1;
         EventDecision::Aggregated { template_id }
+    }
+
+    fn decide_high_signal(
+        &mut self,
+        template_id: TemplateId,
+        spike_decision: SpikeDecision,
+    ) -> EventDecision {
+        match spike_decision {
+            SpikeDecision::Allow => {
+                self.stats.passed_through += 1;
+                EventDecision::PassThrough {
+                    template_id,
+                    reason: PassReason::HighSignal,
+                }
+            }
+            SpikeDecision::Sampled { .. } => {
+                self.stats.passed_through += 1;
+                EventDecision::PassThrough {
+                    template_id,
+                    reason: PassReason::SpikeSampled,
+                }
+            }
+            SpikeDecision::Drop => {
+                self.stats.dropped_by_spike += 1;
+                EventDecision::DroppedBySpike { template_id }
+            }
+        }
     }
 
     fn render_template(&self, id: TemplateId) -> String {
@@ -621,5 +698,115 @@ mod tests {
         let summaries = reducer.flush_all();
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].count, 99);
+    }
+
+    #[test]
+    fn applies_per_service_policies_and_hot_reloads_atomically_without_losing_state() {
+        use crate::policy::ServicePolicy;
+
+        let clock = ManualClock::new(1_000);
+        let mut policies = PolicySet::default();
+        policies.services.insert(
+            "payments".to_owned(),
+            ServicePolicy {
+                low_signal_mode: Some(LowSignalMode::PassThrough),
+                spike_hard_cap: Some(50),
+                ..Default::default()
+            },
+        );
+        policies.services.insert(
+            "noisy-cron".to_owned(),
+            ServicePolicy {
+                low_signal_mode: Some(LowSignalMode::Drop),
+                high_signal_min: Some(Severity::Warn),
+                ..Default::default()
+            },
+        );
+        policies.services.insert(
+            "fast-svc".to_owned(),
+            ServicePolicy {
+                window_ms: Some(1_000),
+                ..Default::default()
+            },
+        );
+
+        let mut reducer = LogReducer::with_policies(
+            ReducerConfig {
+                window_ms: 60_000,
+                ..Default::default()
+            },
+            policies,
+            clock,
+        )
+        .unwrap();
+        let mut notifier = VecNotifier::default();
+
+        // 1. payments em PassThrough: 5 INFO repetitivos passam 100% intactos
+        for i in 0..5 {
+            let ev = make_event("payments", Severity::Info, &format!("charge id={i}"), 100);
+            let (dec, _) = reducer.process(&ev, &mut notifier);
+            assert!(matches!(
+                dec,
+                EventDecision::PassThrough {
+                    reason: PassReason::PolicyPassThrough,
+                    ..
+                }
+            ));
+        }
+
+        // 2. noisy-cron em Drop: INFO é descartado, mas WARN continua passando (high_signal_min=WARN)
+        let info_cron = make_event("noisy-cron", Severity::Info, "heartbeat ok", 80);
+        assert!(matches!(
+            reducer.process(&info_cron, &mut notifier).0,
+            EventDecision::DroppedByPolicy { .. }
+        ));
+        let warn_cron = make_event("noisy-cron", Severity::Warn, "cron slow", 80);
+        assert!(matches!(
+            reducer.process(&warn_cron, &mut notifier).0,
+            EventDecision::PassThrough {
+                reason: PassReason::HighSignal,
+                ..
+            }
+        ));
+        assert_eq!(reducer.stats().dropped_by_policy, 1);
+
+        // 3. fast-svc tem window_ms=1000 enquanto padrão é 60000 -> expira sozinho em t=2500
+        let f1 = make_event("fast-svc", Severity::Info, "tick val=1", 60);
+        let f2 = make_event("fast-svc", Severity::Info, "tick val=2", 60);
+        let _ = reducer.process(&f1, &mut notifier); // novidade
+        let _ = reducer.process(&f2, &mut notifier); // abre janela em t=1000
+        reducer.clock().set_ms(2_500);
+        let expired = reducer.flush_expired();
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].service, "fast-svc");
+
+        // 4. Hot-reload inválido deve falhar e preservar a política anterior intacta
+        let invalid = PolicySet {
+            default_window_ms: Some(10),
+            ..Default::default()
+        };
+        assert!(reducer.apply_policies(invalid).is_err());
+        assert!(matches!(
+            reducer.process(&info_cron, &mut notifier).0,
+            EventDecision::DroppedByPolicy { .. }
+        ));
+
+        // 5. Hot-reload válido muda `noisy-cron` de Drop -> PassThrough em voo!
+        let mut updated = PolicySet::default();
+        updated.services.insert(
+            "noisy-cron".to_owned(),
+            ServicePolicy {
+                low_signal_mode: Some(LowSignalMode::PassThrough),
+                ..Default::default()
+            },
+        );
+        reducer.apply_policies(updated).unwrap();
+        assert!(matches!(
+            reducer.process(&info_cron, &mut notifier).0,
+            EventDecision::PassThrough {
+                reason: PassReason::PolicyPassThrough,
+                ..
+            }
+        ));
     }
 }

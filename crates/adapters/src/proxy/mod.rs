@@ -7,10 +7,12 @@ pub mod pipeline;
 
 use std::io;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
+use siftlog_core::policy::PolicySet;
 use siftlog_core::ports::{SpikeAlert, SystemClock};
 use siftlog_core::pricing::{PricingProfile, Vendor};
 use siftlog_core::reducer::{LogReducer, ReducerConfig, ReducerError};
@@ -28,8 +30,8 @@ use crate::proxy::auth::{ApiKey, UpstreamAuth};
 use crate::proxy::http::{HttpState, build_router};
 use crate::proxy::metrics::{MetricsSnapshot, ProxyMetrics};
 use crate::proxy::pipeline::{
-    AlertTarget, ForwardTarget, ForwarderConfig, UpstreamFormat, run_alert_dispatcher,
-    run_archive_worker, run_forwarder, run_reducer_actor, run_s3_uploader,
+    AlertTarget, ForwardTarget, ForwarderConfig, PolicyReloader, UpstreamFormat,
+    run_alert_dispatcher, run_archive_worker, run_forwarder, run_reducer_actor, run_s3_uploader,
 };
 
 pub const DEFAULT_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -57,6 +59,10 @@ pub enum ProxyError {
 pub struct ProxyConfig {
     pub bind_addr: SocketAddr,
     pub reducer: ReducerConfig,
+    /// Políticas declarativas iniciais por serviço (`siftlog.toml`).
+    pub policies: PolicySet,
+    /// Caminho opcional do arquivo `siftlog.toml` relido em hot-reload (`POST /admin/reload` / `SIGHUP`).
+    pub policy_path: Option<PathBuf>,
     pub pricing: PricingProfile,
     pub drop_attributes: Vec<String>,
     pub upstream_url: Option<String>,
@@ -85,6 +91,8 @@ impl Default for ProxyConfig {
         Self {
             bind_addr: SocketAddr::from(([127, 0, 0, 1], 8080)),
             reducer: ReducerConfig::default(),
+            policies: PolicySet::default(),
+            policy_path: None,
             pricing: PricingProfile::for_vendor(Vendor::Datadog),
             drop_attributes: Vec::new(),
             upstream_url: None,
@@ -110,6 +118,7 @@ impl Default for ProxyConfig {
 pub struct RunningProxy {
     local_addr: SocketAddr,
     metrics: Arc<ProxyMetrics>,
+    reloader: PolicyReloader,
     shutdown: CancellationToken,
     server_task: JoinHandle<Result<(), io::Error>>,
     actor_task: JoinHandle<()>,
@@ -126,6 +135,10 @@ impl RunningProxy {
 
     pub fn metrics(&self) -> &ProxyMetrics {
         &self.metrics
+    }
+
+    pub fn reloader(&self) -> PolicyReloader {
+        self.reloader.clone()
     }
 
     pub fn shutdown_token(&self) -> CancellationToken {
@@ -160,6 +173,7 @@ impl RunningProxy {
 pub struct InMemoryProxy {
     router: Option<Router>,
     metrics: Arc<ProxyMetrics>,
+    reloader: PolicyReloader,
     delivered_batches: Arc<Mutex<Vec<Vec<u8>>>>,
     alerts: Arc<Mutex<Vec<SpikeAlert>>>,
     actor_task: JoinHandle<()>,
@@ -177,6 +191,10 @@ impl InMemoryProxy {
 
     pub fn metrics(&self) -> &ProxyMetrics {
         &self.metrics
+    }
+
+    pub fn reloader(&self) -> PolicyReloader {
+        self.reloader.clone()
     }
 
     /// Fecha o canal de ingestão (drop do `Router`), drena Actor + `flush_all()` + Forwarder
@@ -207,6 +225,7 @@ impl InMemoryProxy {
 struct SpawnedPipeline {
     router: Router,
     metrics: Arc<ProxyMetrics>,
+    reloader: PolicyReloader,
     actor_task: JoinHandle<()>,
     forwarder_task: JoinHandle<()>,
     archive_task: Option<JoinHandle<()>>,
@@ -229,12 +248,14 @@ fn spawn_pipeline(
         return Err(ProxyError::S3RequiresArchiveDir);
     }
 
-    let reducer = LogReducer::new(config.reducer, SystemClock)?;
+    let reducer = LogReducer::with_policies(config.reducer, config.policies, SystemClock)?;
     let metrics = Arc::new(ProxyMetrics::default());
 
     let (ingest_tx, ingest_rx) = mpsc::channel(config.queue_capacity);
+    let (control_tx, control_rx) = mpsc::channel(16);
     let (outbound_tx, outbound_rx) = mpsc::channel(config.queue_capacity.saturating_mul(4));
     let (alert_tx, alert_rx) = mpsc::channel(64);
+    let reloader = PolicyReloader::new(config.policy_path, control_tx, Arc::clone(&metrics));
 
     let (s3_tx, s3_task) = match config.s3_archive {
         Some(s3_cfg) => {
@@ -278,6 +299,7 @@ fn spawn_pipeline(
         config.drop_attributes,
         config.flush_interval,
         ingest_rx,
+        control_rx,
         outbound_tx,
         archive_tx,
         alert_tx,
@@ -288,6 +310,7 @@ fn spawn_pipeline(
     let router = build_router(
         HttpState {
             ingest_tx,
+            reloader: reloader.clone(),
             queue_capacity: config.queue_capacity,
             max_line_bytes: config.max_line_bytes,
             max_decompressed_bytes,
@@ -301,6 +324,7 @@ fn spawn_pipeline(
     Ok(SpawnedPipeline {
         router,
         metrics,
+        reloader,
         actor_task,
         forwarder_task,
         archive_task,
@@ -323,6 +347,7 @@ pub fn build_in_memory_proxy(config: ProxyConfig) -> Result<InMemoryProxy, Proxy
     Ok(InMemoryProxy {
         router: Some(pipeline.router),
         metrics: pipeline.metrics,
+        reloader: pipeline.reloader,
         delivered_batches,
         alerts,
         actor_task: pipeline.actor_task,
@@ -361,6 +386,7 @@ pub async fn start_proxy(config: ProxyConfig) -> Result<RunningProxy, ProxyError
     Ok(RunningProxy {
         local_addr,
         metrics: pipeline.metrics,
+        reloader: pipeline.reloader,
         shutdown,
         server_task,
         actor_task: pipeline.actor_task,

@@ -11,11 +11,13 @@ use siftlog_adapters::archive::{
 use siftlog_adapters::filter::{FilterError, FilterOptions, filter_ndjson_stream};
 use siftlog_adapters::generator::{GeneratorError, write_synthetic_logs};
 use siftlog_adapters::ndjson::{DEFAULT_MAX_LINE_BYTES, ingest_ndjson_reader};
+use siftlog_adapters::policy_config::load_policy_file;
 use siftlog_adapters::proxy::auth::{ApiKey, UpstreamAuth};
-use siftlog_adapters::proxy::pipeline::UpstreamFormat;
+use siftlog_adapters::proxy::pipeline::{PolicyReloader, UpstreamFormat};
 use siftlog_adapters::proxy::{ProxyConfig, start_proxy};
 use siftlog_core::analyzer::{AnalyzerConfig, FinOpsAnalyzer};
 use siftlog_core::drain::DrainConfig;
+use siftlog_core::policy::PolicySet;
 use siftlog_core::ports::VecNotifier;
 use siftlog_core::pricing::{PricingProfile, Vendor};
 use siftlog_core::reducer::ReducerConfig;
@@ -104,6 +106,7 @@ pub(crate) fn run_filter(args: &FilterArgs) -> Result<()> {
         i64::try_from(args.alert_cooldown_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
 
     let archive = build_archive_config(&args.archive);
+    let policies = resolve_policies(args.config.as_deref())?;
 
     let options = FilterOptions {
         reducer: ReducerConfig {
@@ -123,6 +126,7 @@ pub(crate) fn run_filter(args: &FilterArgs) -> Result<()> {
         },
         max_line_bytes: DEFAULT_MAX_LINE_BYTES,
         drop_attributes: args.drop_attrs.clone(),
+        policies,
         archive,
     };
 
@@ -151,6 +155,7 @@ pub(crate) fn run_proxy(args: &ProxyArgs) -> Result<()> {
     let config = build_proxy_config(args, &pricing)?;
     let auth_enabled = config.api_key.is_some();
     let upstream_auth_enabled = config.upstream_auth.is_some();
+    let initial_service_rules = config.policies.service_count();
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -162,6 +167,15 @@ pub(crate) fn run_proxy(args: &ProxyArgs) -> Result<()> {
         let addr = proxy.local_addr();
         let upstream_label = args.upstream.as_deref().unwrap_or("<local-discard>");
         let archive_label = format_archive_label(&args.archive, &args.s3);
+        let config_label = args.config.as_ref().map_or_else(
+            || "<nenhum> (somente flags CLI)".to_owned(),
+            |p| {
+                format!(
+                    "{} ({initial_service_rules} serviços; hot-reload: POST /admin/reload ou SIGHUP)",
+                    p.display()
+                )
+            },
+        );
 
         eprintln!("==========================================================================");
         eprintln!("  siftlog proxy — Sidecar FinOps HTTP Assíncrono");
@@ -178,6 +192,7 @@ pub(crate) fn run_proxy(args: &ProxyArgs) -> Result<()> {
             }
         );
         eprintln!("  Archive    : {archive_label}");
+        eprintln!("  Config     : {config_label}");
         eprintln!(
             "  Segurança  : {}",
             if auth_enabled {
@@ -196,13 +211,14 @@ pub(crate) fn run_proxy(args: &ProxyArgs) -> Result<()> {
         );
         eprintln!("  Pressione Ctrl+C para graceful shutdown (drena fila + flush final)...");
 
-        wait_for_shutdown_signal().await;
+        let reloader = proxy.reloader();
+        wait_for_shutdown_handling_sighup(reloader).await;
         eprintln!("\n[siftlog] encerrando ordenadamente (drenando fila, janelas e archive)...");
 
         let final_snap = proxy.shutdown().await?;
         let savings = final_snap.estimated_savings_usd(&pricing);
         eprintln!(
-            "[siftlog] encerrado: {} eventos ({}) -> {} registros ({}) | -{:.1}% bytes | economia estimada: ${:.4} | archived={} (evicted={}, s3_ok={}, s3_err={}) | 429={} | spikes={}",
+            "[siftlog] encerrado: {} eventos ({}) -> {} registros ({}) | -{:.1}% bytes | economia estimada: ${:.4} | archived={} (evicted={}, s3_ok={}, s3_err={}) | reloads={} | 429={} | spikes={}",
             final_snap.input_events,
             report::format_bytes(final_snap.input_bytes),
             final_snap.output_records,
@@ -213,6 +229,7 @@ pub(crate) fn run_proxy(args: &ProxyArgs) -> Result<()> {
             final_snap.archive_evicted_segments,
             final_snap.archive_s3_uploads,
             final_snap.archive_s3_errors,
+            final_snap.policy_reloads,
             final_snap.backpressure_rejections,
             final_snap.spike_alerts,
         );
@@ -231,6 +248,7 @@ fn build_proxy_config(args: &ProxyArgs, pricing: &PricingProfile) -> Result<Prox
         resolve_upstream_auth(args.upstream_api_key.as_deref(), &args.upstream_auth_header)?;
     let archive = build_archive_config(&args.archive);
     let s3_archive = resolve_s3_archive(&args.s3)?;
+    let policies = resolve_policies(args.config.as_deref())?;
 
     Ok(ProxyConfig {
         bind_addr: args.listen,
@@ -249,6 +267,8 @@ fn build_proxy_config(args: &ProxyArgs, pricing: &PricingProfile) -> Result<Prox
             window_ms,
             ..ReducerConfig::default()
         },
+        policies,
+        policy_path: args.config.clone(),
         pricing: pricing.clone(),
         drop_attributes: args.drop_attrs.clone(),
         upstream_url: args.upstream.clone(),
@@ -462,29 +482,55 @@ fn resolve_upstream_auth(
         .map_err(|msg| anyhow::anyhow!(msg))
 }
 
-async fn wait_for_shutdown_signal() {
+fn resolve_policies(path: Option<&std::path::Path>) -> Result<PolicySet> {
+    let Some(cfg_path) = path else {
+        return Ok(PolicySet::default());
+    };
+    load_policy_file(cfg_path)
+        .with_context(|| format!("falha ao carregar política em {}", cfg_path.display()))
+}
+
+async fn wait_for_shutdown_handling_sighup(reloader: PolicyReloader) {
     #[cfg(unix)]
     {
-        let ctrl_c = async {
-            let _ = tokio::signal::ctrl_c().await;
-        };
-        let terminate = async {
-            if let Ok(mut sigterm) =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            {
-                sigterm.recv().await;
-            } else {
-                std::future::pending::<()>().await;
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        let mut sighup =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+        loop {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => break,
+                () = async {
+                    if let Some(ref mut s) = sigterm {
+                        let _ = s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => break,
+                () = async {
+                    if let Some(ref mut s) = sighup {
+                        let _ = s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    match reloader.reload_from_disk().await {
+                        Ok(out) => eprintln!(
+                            "[siftlog] SIGHUP hot-reload aplicado (gen={}, services={})",
+                            out.generation, out.services_count
+                        ),
+                        Err(err) => eprintln!(
+                            "[siftlog] SIGHUP hot-reload rejeitado (política anterior mantida): {err}"
+                        ),
+                    }
+                }
             }
-        };
-        tokio::select! {
-            () = ctrl_c => {}
-            () = terminate => {}
         }
     }
 
     #[cfg(not(unix))]
     {
+        let _ = reloader;
         let _ = tokio::signal::ctrl_c().await;
     }
 }

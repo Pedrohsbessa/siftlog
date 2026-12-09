@@ -25,6 +25,7 @@ serde_json = "1.0.157"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
 tokio-util = "0.7.20"
+toml = "0.8.23"
 siftlog-core = { path = "crates/core" }
 siftlog-adapters = { path = "crates/adapters" }
 

@@ -46,6 +46,7 @@ SIFTLOG_S3_SECRET_KEY="miniopass" \
   --upstream https://http-intake.logs.datadoghq.com/api/v2/logs \
   --upstream-gzip \
   --window-secs 60 \
+  --config ./siftlog.example.toml \
   --drop-attr kubernetes \
   --archive-dir ./archive \
   --archive-max-mb 512 \
@@ -54,6 +55,9 @@ SIFTLOG_S3_SECRET_KEY="miniopass" \
   --archive-s3-endpoint http://127.0.0.1:9000 \
   --archive-s3-bucket siftlog-archive \
   --archive-s3-prefix prod
+
+# Hot-reload de siftlog.toml sem restart (HTTP protegido ou SIGHUP)
+curl -X POST -H "Authorization: Bearer minha-chave" http://127.0.0.1:8080/admin/reload
 curl -s http://127.0.0.1:8080/metrics
 ```
 
@@ -64,6 +68,6 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
-# Laboratório E2E completo em Docker (22 cenários: segurança, gzip/zip-bomb, 50k logs, caos, 429, retenção, SIGTERM, replay e S3/MinIO)
+# Laboratório E2E completo em Docker (24 cenários: segurança, gzip/zip-bomb, políticas TOML + hot-reload, 50k logs, caos, 429, retenção, SIGTERM, replay e S3/MinIO)
 ./e2e/run-e2e.sh
 ```

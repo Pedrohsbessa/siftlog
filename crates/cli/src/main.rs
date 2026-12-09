@@ -191,6 +191,9 @@ pub(crate) struct FilterArgs {
     /// Atributo JSON de topo a remover de eventos pass-through (pode repetir a flag).
     #[arg(long = "drop-attr")]
     pub drop_attrs: Vec<String>,
+    /// Arquivo TOML opcional com políticas declarativas por serviço (`siftlog.toml`).
+    #[arg(short, long)]
+    pub config: Option<PathBuf>,
     #[command(flatten)]
     pub archive: ArchiveRetentionArgs,
     /// Limite máximo de clusters Drain em memória (proteção anti-OOM).
@@ -224,9 +227,12 @@ pub(crate) struct ProxyArgs {
     /// URL de webhook (Slack/Discord/HTTP) para alertas do *Spike Circuit Breaker*.
     #[arg(long)]
     pub webhook_url: Option<String>,
-    /// Chave de API exigida em `/v1/logs` e `/api/v2/logs` (ou defina `SIFTLOG_API_KEY`).
+    /// Chave de API exigida em `/v1/logs`, `/api/v2/logs` e `/admin/reload` (ou `SIFTLOG_API_KEY`).
     #[arg(long)]
     pub api_key: Option<String>,
+    /// Arquivo TOML opcional com políticas declarativas por serviço (hot-reload via `POST /admin/reload` ou `SIGHUP`).
+    #[arg(short, long)]
+    pub config: Option<PathBuf>,
     #[command(flatten)]
     pub archive: ArchiveRetentionArgs,
     #[command(flatten)]

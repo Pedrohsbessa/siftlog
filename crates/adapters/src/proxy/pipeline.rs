@@ -1,5 +1,5 @@
-use std::collections::HashSet;
 use std::io::Write as _;
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -8,13 +8,15 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use serde::Serialize;
 use siftlog_core::model::LogEvent;
+use siftlog_core::policy::PolicySet;
 use siftlog_core::ports::{AggregatedSummary, AlertNotifier, SpikeAlert, SpikeReason, SystemClock};
 use siftlog_core::reducer::{EventDecision, LogReducer, ReducerStats};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::MissedTickBehavior;
 
 use crate::archive::manifest::MANIFEST_FILE_NAME;
 use crate::archive::{FlightRecorder, S3Uploader, SealedSegment};
+use crate::policy_config::load_policy_file;
 use crate::proxy::auth::UpstreamAuth;
 use crate::proxy::metrics::ProxyMetrics;
 
@@ -43,6 +45,111 @@ pub(crate) struct S3SegmentUpload {
     pub segment_name: String,
     pub segment_bytes: Vec<u8>,
     pub manifest_bytes: Vec<u8>,
+}
+
+/// Resultado retornado após um hot-reload atômico de políticas por serviço.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct PolicyReloadOutcome {
+    pub generation: u64,
+    pub services_count: usize,
+}
+
+pub(crate) enum ControlCommand {
+    ApplyPolicy {
+        policies: PolicySet,
+        reply: oneshot::Sender<Result<PolicyReloadOutcome, String>>,
+    },
+}
+
+/// Handle clonável para disparar hot-reload sem restart (via `POST /admin/reload` ou `SIGHUP`).
+#[derive(Debug, Clone)]
+pub struct PolicyReloader {
+    config_path: Option<PathBuf>,
+    control_tx: mpsc::Sender<ControlCommand>,
+    metrics: Arc<ProxyMetrics>,
+}
+
+impl PolicyReloader {
+    pub(crate) const fn new(
+        config_path: Option<PathBuf>,
+        control_tx: mpsc::Sender<ControlCommand>,
+        metrics: Arc<ProxyMetrics>,
+    ) -> Self {
+        Self {
+            config_path,
+            control_tx,
+            metrics,
+        }
+    }
+
+    /// Relê e valida `siftlog.toml` fora do Actor (em `spawn_blocking`) e aplica atomicamente.
+    pub async fn reload_from_disk(&self) -> Result<PolicyReloadOutcome, String> {
+        let Some(path) = self.config_path.clone() else {
+            self.metrics
+                .policy_reload_errors
+                .fetch_add(1, Ordering::Relaxed);
+            return Err("nenhum arquivo --config configurado para hot-reload".to_owned());
+        };
+
+        let loaded = tokio::task::spawn_blocking(move || load_policy_file(&path))
+            .await
+            .map_err(|err| format!("falha interna ao ler arquivo de política: {err}"))
+            .and_then(|res| res.map_err(|err| err.to_string()));
+
+        let policies = match loaded {
+            Ok(p) => p,
+            Err(msg) => {
+                self.metrics
+                    .policy_reload_errors
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(msg);
+            }
+        };
+
+        self.apply_policy(policies).await
+    }
+
+    /// Aplica diretamente um `PolicySet` validado no Actor do proxy.
+    pub async fn apply_policy(&self, policies: PolicySet) -> Result<PolicyReloadOutcome, String> {
+        if let Err(err) = policies.validate() {
+            self.metrics
+                .policy_reload_errors
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(err.to_string());
+        }
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .control_tx
+            .send(ControlCommand::ApplyPolicy {
+                policies,
+                reply: reply_tx,
+            })
+            .await
+            .is_err()
+        {
+            self.metrics
+                .policy_reload_errors
+                .fetch_add(1, Ordering::Relaxed);
+            return Err("proxy em processo de desligamento".to_owned());
+        }
+
+        match reply_rx.await {
+            Ok(Ok(outcome)) => Ok(outcome),
+            Ok(Err(msg)) => {
+                self.metrics
+                    .policy_reload_errors
+                    .fetch_add(1, Ordering::Relaxed);
+                Err(msg)
+            }
+            Err(_) => {
+                self.metrics
+                    .policy_reload_errors
+                    .fetch_add(1, Ordering::Relaxed);
+                Err("canal de confirmação de reload encerrado".to_owned())
+            }
+        }
+    }
 }
 
 /// Destino do Forwarder: HTTP real (`reqwest`), descarte local ou coletor em memória para testes.
@@ -116,13 +223,15 @@ pub(crate) async fn run_reducer_actor(
     drop_attributes: Vec<String>,
     flush_interval: Duration,
     mut ingest_rx: mpsc::Receiver<IngestBatch>,
+    mut control_rx: mpsc::Receiver<ControlCommand>,
     outbound_tx: mpsc::Sender<OutboundLine>,
     archive_tx: Option<mpsc::Sender<ArchiveItem>>,
     alert_tx: mpsc::Sender<SpikeAlert>,
     metrics: Arc<ProxyMetrics>,
 ) {
-    let drop_set: HashSet<&str> = drop_attributes.iter().map(String::as_str).collect();
     let mut notifier = ChannelNotifier { tx: alert_tx };
+    let mut control_open = true;
+    let mut policy_generation = 1_u64;
 
     let mut ticker = tokio::time::interval(flush_interval);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -136,19 +245,55 @@ pub(crate) async fn run_reducer_actor(
                     break;
                 };
                 for record in batch {
-                    if let Some(tx) = archive_tx.as_ref() {
-                        let _ = tx.send((record.raw_json.clone(), record.event.clone())).await;
-                    }
-                    process_incoming_record(
+                    handle_actor_record(
                         &mut reducer,
                         record,
-                        &drop_set,
+                        &drop_attributes,
                         &mut notifier,
                         &outbound_tx,
+                        archive_tx.as_ref(),
                         &metrics,
                     ).await;
                 }
                 sync_reducer_metrics(reducer.stats(), &metrics);
+            }
+            maybe_cmd = control_rx.recv(), if control_open => {
+                match maybe_cmd {
+                    Some(ControlCommand::ApplyPolicy { policies, reply }) => {
+                        // Barreira causal limitada: drena lotes já enfileirados antes do reload
+                        // para manter ordenação estrita sem starvation sob carga contínua.
+                        let pending_limit = ingest_rx.max_capacity().max(1);
+                        for _ in 0..pending_limit {
+                            let Ok(batch) = ingest_rx.try_recv() else {
+                                break;
+                            };
+                            for record in batch {
+                                handle_actor_record(
+                                    &mut reducer,
+                                    record,
+                                    &drop_attributes,
+                                    &mut notifier,
+                                    &outbound_tx,
+                                    archive_tx.as_ref(),
+                                    &metrics,
+                                ).await;
+                            }
+                        }
+                        sync_reducer_metrics(reducer.stats(), &metrics);
+
+                        let services_count = policies.service_count();
+                        let res = reducer.apply_policies(policies).map(|()| {
+                            policy_generation += 1;
+                            metrics.policy_reloads.fetch_add(1, Ordering::Relaxed);
+                            PolicyReloadOutcome {
+                                generation: policy_generation,
+                                services_count,
+                            }
+                        }).map_err(|err| err.to_string());
+                        let _ = reply.send(res);
+                    }
+                    None => control_open = false,
+                }
             }
             _ = ticker.tick() => {
                 let summaries = reducer.flush_expired();
@@ -262,10 +407,35 @@ pub(crate) async fn run_s3_uploader(
     }
 }
 
+async fn handle_actor_record(
+    reducer: &mut LogReducer<SystemClock>,
+    record: IncomingRecord,
+    base_drop_attributes: &[String],
+    notifier: &mut ChannelNotifier,
+    outbound_tx: &mpsc::Sender<OutboundLine>,
+    archive_tx: Option<&mpsc::Sender<ArchiveItem>>,
+    metrics: &ProxyMetrics,
+) {
+    if let Some(tx) = archive_tx {
+        let _ = tx
+            .send((record.raw_json.clone(), record.event.clone()))
+            .await;
+    }
+    process_incoming_record(
+        reducer,
+        record,
+        base_drop_attributes,
+        notifier,
+        outbound_tx,
+        metrics,
+    )
+    .await;
+}
+
 async fn process_incoming_record(
     reducer: &mut LogReducer<SystemClock>,
     record: IncomingRecord,
-    drop_set: &HashSet<&str>,
+    base_drop_attributes: &[String],
     notifier: &mut ChannelNotifier,
     outbound_tx: &mpsc::Sender<OutboundLine>,
     metrics: &ProxyMetrics,
@@ -274,10 +444,18 @@ async fn process_incoming_record(
     emit_summaries(&flushed, outbound_tx, metrics).await;
 
     if matches!(decision, EventDecision::PassThrough { .. }) {
-        let encoded = if drop_set.is_empty() {
-            record.raw_json
+        let encoded = if reducer
+            .policies()
+            .has_drop_attributes_for(&record.event.service, base_drop_attributes)
+        {
+            strip_json_attributes(
+                record.raw_json,
+                reducer
+                    .policies()
+                    .drop_attributes_for(&record.event.service, base_drop_attributes),
+            )
         } else {
-            strip_json_attributes(record.raw_json, drop_set)
+            record.raw_json
         };
         let byte_len = (encoded.len() + 1) as u64;
         metrics.output_records.fetch_add(1, Ordering::Relaxed);
@@ -286,13 +464,16 @@ async fn process_incoming_record(
     }
 }
 
-fn strip_json_attributes(raw_json: Vec<u8>, drop_set: &HashSet<&str>) -> Vec<u8> {
+fn strip_json_attributes<'a>(
+    raw_json: Vec<u8>,
+    drop_keys: impl Iterator<Item = &'a str>,
+) -> Vec<u8> {
     let Ok(serde_json::Value::Object(mut map)) = serde_json::from_slice(&raw_json) else {
         return raw_json;
     };
     let mut removed = false;
-    for key in drop_set {
-        if map.remove(*key).is_some() {
+    for key in drop_keys {
+        if map.remove(key).is_some() {
             removed = true;
         }
     }
@@ -345,6 +526,9 @@ fn sync_reducer_metrics(stats: &ReducerStats, metrics: &ProxyMetrics) {
     metrics
         .dropped_by_spike
         .store(stats.dropped_by_spike, Ordering::Relaxed);
+    metrics
+        .dropped_by_policy
+        .store(stats.dropped_by_policy, Ordering::Relaxed);
     metrics
         .spike_alerts
         .store(stats.spike_alerts, Ordering::Relaxed);
