@@ -1,0 +1,6 @@
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
+//! Adaptadores de entrada, saída e geração de dados do `siftlog`.
+
+pub mod generator;
+pub mod ndjson;

@@ -1,0 +1,183 @@
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
+mod report;
+
+use std::fs::File;
+use std::io::{self, BufReader, BufWriter, ErrorKind, Write};
+use std::path::PathBuf;
+use std::time::Instant;
+
+use anyhow::{Context, Result};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use siftlog_adapters::generator::{GeneratorError, write_synthetic_logs};
+use siftlog_adapters::ndjson::{DEFAULT_MAX_LINE_BYTES, ingest_ndjson_reader};
+use siftlog_core::analyzer::{AnalyzerConfig, FinOpsAnalyzer};
+use siftlog_core::drain::DrainConfig;
+use siftlog_core::pricing::{PricingProfile, Vendor};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "siftlog",
+    version,
+    about = "Motor FinOps de observabilidade em Rust — Raio-X e redução inteligente de logs"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Gera logs NDJSON sintéticos realistas para testes e benchmarks locais.
+    Gen(GenArgs),
+    /// Analisa um arquivo ou stdin NDJSON e gera o Raio-X `FinOps`.
+    Analyze(AnalyzeArgs),
+}
+
+#[derive(Debug, Args)]
+struct GenArgs {
+    /// Quantidade de linhas NDJSON a gerar.
+    #[arg(long, default_value_t = 20_000)]
+    count: usize,
+    /// Seed determinística do gerador.
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    /// Arquivo de saída (se omitido, escreve em stdout).
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum VendorArg {
+    Datadog,
+    Cloudwatch,
+    Newrelic,
+    GrafanaCloud,
+    Custom,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum OutputFormat {
+    Table,
+    Json,
+}
+
+#[derive(Debug, Args)]
+struct AnalyzeArgs {
+    /// Arquivo NDJSON de entrada (se omitido, lê de stdin).
+    file: Option<PathBuf>,
+    /// Perfil tarifário do provedor de observabilidade.
+    #[arg(long, value_enum, default_value_t = VendorArg::Datadog)]
+    vendor: VendorArg,
+    /// Preço por GB ingerido em USD (usado quando --vendor custom).
+    #[arg(long, default_value_t = 0.50)]
+    price_per_gb: f64,
+    /// Preço por 1M de eventos indexados em USD (usado quando --vendor custom).
+    #[arg(long, default_value_t = 0.0)]
+    price_per_million: f64,
+    /// Quantidade máxima de templates/atributos exibidos nos rankings.
+    #[arg(long, default_value_t = 10)]
+    top: usize,
+    /// Fator multiplicador para projetar a amostra para um mês (ex: 720 se amostra = 1h).
+    #[arg(long, default_value_t = 1.0)]
+    monthly_scale: f64,
+    /// Mínimo de repetições de um template INFO/DEBUG para sugerir agregação.
+    #[arg(long, default_value_t = 5)]
+    min_repetitions: u64,
+    /// Fator médio estimado de compressão na agregação por janela.
+    #[arg(long, default_value_t = 50)]
+    aggregation_ratio: u64,
+    /// Limite máximo de clusters Drain em memória (proteção anti-OOM).
+    #[arg(long, default_value_t = 10_000)]
+    max_clusters: usize,
+    /// Formato de saída do relatório.
+    #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+    format: OutputFormat,
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Gen(args) => run_gen(&args),
+        Command::Analyze(args) => run_analyze(&args),
+    }
+}
+
+fn run_gen(args: &GenArgs) -> Result<()> {
+    let result = if let Some(path) = &args.output {
+        let file = File::create(path)
+            .with_context(|| format!("não foi possível criar {}", path.display()))?;
+        let mut writer = BufWriter::new(file);
+        write_synthetic_logs(&mut writer, args.count, args.seed)?;
+        writer.flush().map_err(GeneratorError::from)
+    } else {
+        let stdout = io::stdout();
+        let mut writer = BufWriter::new(stdout.lock());
+        let res = write_synthetic_logs(&mut writer, args.count, args.seed);
+        if res.is_ok() {
+            writer.flush().map_err(GeneratorError::from)
+        } else {
+            res
+        }
+    };
+
+    match result {
+        Ok(()) => Ok(()),
+        Err(GeneratorError::Io(err)) if err.kind() == ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn run_analyze(args: &AnalyzeArgs) -> Result<()> {
+    let pricing = match args.vendor {
+        VendorArg::Datadog => PricingProfile::for_vendor(Vendor::Datadog),
+        VendorArg::Cloudwatch => PricingProfile::for_vendor(Vendor::CloudWatch),
+        VendorArg::Newrelic => PricingProfile::for_vendor(Vendor::NewRelic),
+        VendorArg::GrafanaCloud => PricingProfile::for_vendor(Vendor::GrafanaCloud),
+        VendorArg::Custom => {
+            PricingProfile::custom("Custom", args.price_per_gb, args.price_per_million)?
+        }
+    };
+
+    let config = AnalyzerConfig {
+        drain: DrainConfig {
+            max_clusters: args.max_clusters,
+            ..DrainConfig::default()
+        },
+        min_repetitions: args.min_repetitions,
+        aggregation_ratio: args.aggregation_ratio,
+        monthly_scale: args.monthly_scale,
+        ..AnalyzerConfig::default()
+    };
+
+    let mut analyzer = FinOpsAnalyzer::new(config)?;
+    let started = Instant::now();
+
+    if let Some(path) = &args.file {
+        let file = File::open(path)
+            .with_context(|| format!("não foi possível abrir {}", path.display()))?;
+        let reader = BufReader::with_capacity(64 * 1024, file);
+        ingest_ndjson_reader(reader, &mut analyzer, DEFAULT_MAX_LINE_BYTES)?;
+    } else {
+        let stdin = io::stdin();
+        let reader = BufReader::with_capacity(64 * 1024, stdin.lock());
+        ingest_ndjson_reader(reader, &mut analyzer, DEFAULT_MAX_LINE_BYTES)?;
+    }
+
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let finops_report = analyzer.build_report(&pricing, args.top);
+
+    let output = match args.format {
+        OutputFormat::Table => report::render_table(&finops_report, elapsed_ms),
+        OutputFormat::Json => report::render_json(&finops_report, elapsed_ms)?,
+    };
+
+    let mut stdout = io::stdout().lock();
+    if let Err(err) = writeln!(stdout, "{output}")
+        && err.kind() != ErrorKind::BrokenPipe
+    {
+        return Err(err.into());
+    }
+
+    Ok(())
+}
