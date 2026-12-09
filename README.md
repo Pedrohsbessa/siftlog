@@ -25,6 +25,12 @@ cargo build --release
 
 # Analisar um arquivo NDJSON existente com saída JSON
 ./target/release/siftlog analyze prod-sample.jsonl --vendor cloudwatch --format json
+
+# Filtrar um stream NDJSON com agregação temporal, Spike Circuit Breaker e remoção de atributos
+./target/release/siftlog filter prod-sample.jsonl \
+  --window-secs 60 \
+  --drop-attr kubernetes \
+  --output filtered.jsonl
 ```
 
 ## Verificação (Guardrails)

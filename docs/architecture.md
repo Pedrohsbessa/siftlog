@@ -88,8 +88,45 @@ Processa eventos em streaming (`ingest(&mut self, event: &LogEvent)`) mantendo c
 
 ---
 
+## Escopo do Milestone 2 — Motor de Redução Temporal + *Spike Circuit Breaker* (`filter`)
+
+### 1. Portas / Inversão de Dependência (`siftlog-core::ports`)
+
+- `Clock`: abstrai o tempo em milissegundos (`now_ms(&self) -> i64`). Permite testes 100% determinísticos via `FakeClock` (zero `sleep`) e operação em tempo real via `SystemClock`.
+- `AlertNotifier`: recebe `SpikeAlert` quando o circuit breaker dispara por anomalia de taxa ou estouro de teto.
+- `RecordSink`: recebe `ReducedRecord` (`PassThrough` ou `AggregatedSummary`).
+
+### 2. *Spike Circuit Breaker* (`siftlog-core::spike`)
+
+Protege a fatura contra deploys com `LOG_LEVEL=DEBUG` ou loops infinitos de erro:
+
+- Monitora contagem por chave `(service, TemplateId)` em janelas fixas (`bucket_ms`, padrão `10_000` ms).
+- Mantém baseline adaptativo via **EWMA** (*Exponentially Weighted Moving Average*, `alpha` padrão `0.3`) após `warmup_buckets` janelas.
+- **Disparo (`Tripped`)** ocorre quando `count_in_bucket > hard_cap_per_bucket` **ou** (após warmup) `count_in_bucket >= min_spike_count && count_in_bucket > ewma * spike_multiplier`.
+- **Amostragem logarítmica:** durante um spike, apenas ocorrências cujo excesso seja potência de 2 (`1, 2, 4, 8, 16, 32...`) passam — mantendo visibilidade do incidente sem explodir a fatura.
+- **Anti-Alert-Storm:** emite no máximo 1 `SpikeAlert` por chave a cada janela em que o breaker dispara.
+- **Anti-OOM:** tabela limitada por `max_tracked_keys` (padrão `10_000`).
+
+### 3. Motor de Redução Ativa (`siftlog-core::reducer`)
+
+Decide o destino de cada `LogEvent` em streaming:
+
+1. **Circuit Breaker primeiro:** se o `SpikeGuard` estiver disparado para `(service, template_id)`:
+   - Emite `PassThrough` apenas nas potências de 2 (amostragem logarítmica); demais eventos são contabilizados como `DroppedBySpike`.
+2. **Alto sinal (`WARN`/`ERROR`/`FATAL`) e Novidades (`is_new == true`):**
+   - Passam imediatamente (`PassThrough`).
+3. **Ruído repetitivo (`TRACE`/`DEBUG`/`INFO`):**
+   - Acumulados em janelas temporais (`window_ms`, padrão `60_000` ms), limitadas por `max_active_windows` (anti-OOM).
+   - Ao expirar a janela (ou em `flush()`), emite **1 `AggregatedSummary`** com `template`, `count`, `total_bytes`, `first_seen_ms`, `last_seen_ms` e `sample_message`.
+
+### 4. Subcomando `siftlog filter` (`siftlog-cli` + `siftlog-adapters`)
+
+- `siftlog filter [FILE] [--output FILE] [--window-secs 60] [--spike-cap 500] [--spike-multiplier 8.0] [--drop-attr KEY]...`
+- Processa NDJSON em streaming (usando timestamp do próprio evento em modo offline), remove atributos obesos configurados em `--drop-attr`, emite logs originais + resumos agregados em NDJSON (`stdout`/`--output`) e imprime telemetria FinOps + alertas de spike em `stderr`.
+
+---
+
 ## Roadmap Próximos Milestones
 
-- **Milestone 2:** Motor de redução temporal (windowed aggregation), preservação de novidades e *Spike Circuit Breaker* (EWMA + amostragem logarítmica) com `FakeClock`.
 - **Milestone 3:** Proxy HTTP assíncrono (`axum` + `tokio`), backpressure com canais limitados, `/metrics` Prometheus / TUI `ratatui`.
 - **Milestone 4:** *Flight Recorder* lossless em Apache Parquet + Zstd (`arrow-rs`) e comando `siftlog replay`.
