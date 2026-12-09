@@ -9,11 +9,15 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use siftlog_adapters::filter::{FilterError, FilterOptions, filter_ndjson_stream};
 use siftlog_adapters::generator::{GeneratorError, write_synthetic_logs};
 use siftlog_adapters::ndjson::{DEFAULT_MAX_LINE_BYTES, ingest_ndjson_reader};
 use siftlog_core::analyzer::{AnalyzerConfig, FinOpsAnalyzer};
 use siftlog_core::drain::DrainConfig;
+use siftlog_core::ports::VecNotifier;
 use siftlog_core::pricing::{PricingProfile, Vendor};
+use siftlog_core::reducer::ReducerConfig;
+use siftlog_core::spike::SpikeConfig;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -32,6 +36,8 @@ enum Command {
     Gen(GenArgs),
     /// Analisa um arquivo ou stdin NDJSON e gera o Raio-X `FinOps`.
     Analyze(AnalyzeArgs),
+    /// Filtra um stream NDJSON aplicando agregação temporal, circuit breaker e corte de atributos.
+    Filter(FilterArgs),
 }
 
 #[derive(Debug, Args)]
@@ -95,11 +101,42 @@ struct AnalyzeArgs {
     format: OutputFormat,
 }
 
+#[derive(Debug, Args)]
+struct FilterArgs {
+    /// Arquivo NDJSON de entrada (se omitido, lê de stdin).
+    file: Option<PathBuf>,
+    /// Arquivo NDJSON de saída (se omitido, escreve em stdout).
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+    /// Duração da janela de agregação de logs repetitivos em segundos.
+    #[arg(long, default_value_t = 60)]
+    window_secs: u64,
+    /// Duração do bucket do *Spike Circuit Breaker* em segundos.
+    #[arg(long, default_value_t = 10)]
+    spike_bucket_secs: u64,
+    /// Teto absoluto de eventos por bucket antes de abrir o circuit breaker.
+    #[arg(long, default_value_t = 500)]
+    spike_cap: u64,
+    /// Multiplicador EWMA para detecção adaptativa de spikes.
+    #[arg(long, default_value_t = 6.0)]
+    spike_multiplier: f64,
+    /// Atributo JSON de topo a remover de eventos pass-through (pode repetir a flag).
+    #[arg(long = "drop-attr")]
+    drop_attrs: Vec<String>,
+    /// Limite máximo de clusters Drain em memória (proteção anti-OOM).
+    #[arg(long, default_value_t = 10_000)]
+    max_clusters: usize,
+    /// Suprime o resumo operacional exibido em stderr.
+    #[arg(short, long, default_value_t = false)]
+    quiet: bool,
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Gen(args) => run_gen(&args),
         Command::Analyze(args) => run_analyze(&args),
+        Command::Filter(args) => run_filter(&args),
     }
 }
 
@@ -180,4 +217,92 @@ fn run_analyze(args: &AnalyzeArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn run_filter(args: &FilterArgs) -> Result<()> {
+    let window_ms = i64::try_from(args.window_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
+    let bucket_ms = i64::try_from(args.spike_bucket_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
+
+    let options = FilterOptions {
+        reducer: ReducerConfig {
+            drain: DrainConfig {
+                max_clusters: args.max_clusters,
+                ..DrainConfig::default()
+            },
+            spike: SpikeConfig {
+                bucket_ms,
+                hard_cap_per_bucket: args.spike_cap,
+                spike_multiplier: args.spike_multiplier,
+                ..SpikeConfig::default()
+            },
+            window_ms,
+            ..ReducerConfig::default()
+        },
+        max_line_bytes: DEFAULT_MAX_LINE_BYTES,
+        drop_attributes: args.drop_attrs.clone(),
+    };
+
+    let mut notifier = VecNotifier::default();
+    let started = Instant::now();
+
+    let result = run_filter_io(args, &options, &mut notifier);
+    let outcome = match result {
+        Ok(outcome) => outcome,
+        Err(FilterError::Io(err)) if err.kind() == ErrorKind::BrokenPipe => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
+
+    if !args.quiet {
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let summary = report::render_filter_summary(&outcome, notifier.alerts(), elapsed_ms);
+        let mut stderr = io::stderr().lock();
+        let _ = writeln!(stderr, "{summary}");
+    }
+
+    Ok(())
+}
+
+fn run_filter_io(
+    args: &FilterArgs,
+    options: &FilterOptions,
+    notifier: &mut VecNotifier,
+) -> Result<siftlog_adapters::filter::FilterOutcome, FilterError> {
+    match (&args.file, &args.output) {
+        (Some(in_path), Some(out_path)) => {
+            let reader = BufReader::with_capacity(
+                64 * 1024,
+                File::open(in_path).map_err(siftlog_adapters::ndjson::IngestError::from)?,
+            );
+            let writer = BufWriter::with_capacity(
+                64 * 1024,
+                File::create(out_path).map_err(FilterError::Io)?,
+            );
+            filter_ndjson_stream(reader, writer, options, notifier)
+        }
+        (Some(in_path), None) => {
+            let reader = BufReader::with_capacity(
+                64 * 1024,
+                File::open(in_path).map_err(siftlog_adapters::ndjson::IngestError::from)?,
+            );
+            let stdout = io::stdout();
+            let writer = BufWriter::with_capacity(64 * 1024, stdout.lock());
+            filter_ndjson_stream(reader, writer, options, notifier)
+        }
+        (None, Some(out_path)) => {
+            let stdin = io::stdin();
+            let reader = BufReader::with_capacity(64 * 1024, stdin.lock());
+            let writer = BufWriter::with_capacity(
+                64 * 1024,
+                File::create(out_path).map_err(FilterError::Io)?,
+            );
+            filter_ndjson_stream(reader, writer, options, notifier)
+        }
+        (None, None) => {
+            let stdin = io::stdin();
+            let stdout = io::stdout();
+            let reader = BufReader::with_capacity(64 * 1024, stdin.lock());
+            let writer = BufWriter::with_capacity(64 * 1024, stdout.lock());
+            filter_ndjson_stream(reader, writer, options, notifier)
+        }
+    }
 }

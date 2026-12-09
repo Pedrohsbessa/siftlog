@@ -1,10 +1,12 @@
 use std::fmt::Write as _;
 
 use serde::Serialize;
+use siftlog_adapters::filter::FilterOutcome;
 use siftlog_core::analyzer::{
     AttributeFinding, CostSummary, FinOpsReport, RecommendedAction, ServiceBreakdown,
     TemplateFinding,
 };
+use siftlog_core::ports::{SpikeAlert, SpikeReason};
 
 /// Renderiza o relatório `FinOps` como texto tabular legível para terminal.
 pub fn render_table(report: &FinOpsReport, elapsed_ms: f64) -> String {
@@ -161,6 +163,92 @@ fn write_services_section(out: &mut String, services: &[ServiceBreakdown]) {
             format_u64(svc.high_signal_events),
         );
     }
+}
+
+/// Renderiza o resumo operacional do comando `siftlog filter` para exibição em `stderr`.
+pub fn render_filter_summary(
+    outcome: &FilterOutcome,
+    alerts: &[SpikeAlert],
+    elapsed_ms: f64,
+) -> String {
+    let mut out = String::with_capacity(1024);
+    let stats = outcome.stats;
+    let output_records = stats.output_records();
+    let event_red = if stats.input_events == 0 {
+        0.0
+    } else {
+        (stats.input_events.saturating_sub(output_records) as f64) * 100.0
+            / (stats.input_events as f64)
+    };
+    let byte_red = if stats.input_bytes == 0 {
+        0.0
+    } else {
+        (stats.input_bytes.saturating_sub(outcome.output_bytes) as f64) * 100.0
+            / (stats.input_bytes as f64)
+    };
+
+    let _ = writeln!(
+        out,
+        "=========================================================================="
+    );
+    let _ = writeln!(out, "  siftlog filter — Resumo da Redução Ativa");
+    let _ = writeln!(
+        out,
+        "=========================================================================="
+    );
+    let _ = writeln!(
+        out,
+        "  Entrada  : {} eventos ({})  |  malformados: {}",
+        format_u64(stats.input_events),
+        format_bytes(stats.input_bytes),
+        format_u64(outcome.malformed_lines),
+    );
+    let _ = writeln!(
+        out,
+        "  Saída    : {} registros ({})  |  redução: -{:.1}% eventos / -{:.1}% bytes",
+        format_u64(output_records),
+        format_bytes(outcome.output_bytes),
+        event_red,
+        byte_red,
+    );
+    let _ = writeln!(
+        out,
+        "  Detalhes : {} pass-through | {} agregados -> {} resumos | {} descartados por spike",
+        format_u64(stats.passed_through),
+        format_u64(stats.aggregated_events),
+        format_u64(stats.emitted_summaries),
+        format_u64(stats.dropped_by_spike),
+    );
+    let _ = writeln!(
+        out,
+        "  Atributos removidos: {} ocorrências  |  Tempo: {:.1} ms",
+        format_u64(outcome.dropped_attribute_hits),
+        elapsed_ms,
+    );
+
+    if !alerts.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "Alertas de Spike Circuit Breaker ({}):", alerts.len());
+        for alert in alerts.iter().take(10) {
+            let reason = match alert.reason {
+                SpikeReason::HardCapExceeded { cap } => format!("hard_cap>{cap}"),
+                SpikeReason::AnomalyMultiplier { multiplier } => {
+                    format!("ewma>{multiplier:.1}x (base={:.1})", alert.baseline_ewma)
+                }
+            };
+            let _ = writeln!(
+                out,
+                "  [SPIKE] {:<16} {:<5} count={} ({}) -> {}",
+                truncate(&alert.service, 16),
+                alert.severity.as_str(),
+                alert.count_in_bucket,
+                reason,
+                truncate(&alert.template, 56),
+            );
+        }
+    }
+
+    out
 }
 
 /// Serializa o relatório `FinOps` como JSON estruturado usando DTOs dedicados de apresentação.

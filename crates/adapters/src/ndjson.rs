@@ -24,70 +24,69 @@ pub enum IngestError {
 
 /// Faz parsing de uma única linha JSON para o modelo de domínio `LogEvent`.
 pub fn parse_ndjson_line(line: &str) -> Option<LogEvent> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    let Value::Object(map) = serde_json::from_str::<Value>(trimmed).ok()? else {
-        return None;
-    };
-
-    let message = find_string_field(&map, MESSAGE_KEYS).unwrap_or_default();
-    let severity = find_string_field(&map, LEVEL_KEYS)
-        .and_then(|lvl| Severity::parse(&lvl))
-        .unwrap_or(Severity::Info);
-    let service = find_string_field(&map, SERVICE_KEYS)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".to_owned());
-    let timestamp_ms = find_timestamp_ms(&map);
-
-    let mut attributes = Vec::new();
-    for (key, val) in &map {
-        if is_core_field(key) {
-            continue;
-        }
-        // Inclui o custo aproximado de `"key":` + valor serializado
-        let byte_len = key.len() + 3 + serialized_byte_len(val);
-        attributes.push(AttributeSize {
-            key: key.clone(),
-            byte_len,
-        });
-    }
-
-    Some(LogEvent {
-        timestamp_ms,
-        service,
-        severity,
-        message,
-        raw_bytes: trimmed.len(),
-        attributes,
-    })
+    parse_ndjson_with_map(line).map(|(_, event)| event)
 }
 
 /// Consome um stream NDJSON linha a linha com limite rígido de bytes por linha (anti-OOM).
 /// Retorna a quantidade de linhas não-vazias inspecionadas (válidas + malformadas).
 pub fn ingest_ndjson_reader<R: BufRead>(
-    mut reader: R,
+    reader: R,
     analyzer: &mut FinOpsAnalyzer,
     max_line_bytes: usize,
 ) -> Result<u64, IngestError> {
+    let mut inspected = 0_u64;
+    for_each_bounded_line(reader, max_line_bytes, |item| -> Result<(), IngestError> {
+        match item {
+            BoundedLine::Valid(line) => {
+                inspected += 1;
+                match parse_ndjson_line(line) {
+                    Some(event) => analyzer.ingest(&event),
+                    None => analyzer.record_malformed(),
+                }
+            }
+            BoundedLine::Oversized | BoundedLine::InvalidUtf8 => {
+                inspected += 1;
+                analyzer.record_malformed();
+            }
+        }
+        Ok(())
+    })?;
+    Ok(inspected)
+}
+
+/// Linha lida com limite estrito de bytes por `for_each_bounded_line`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum BoundedLine<'a> {
+    Valid(&'a str),
+    Oversized,
+    InvalidUtf8,
+}
+
+/// Scanner streaming anti-OOM reutilizado por `analyze` e `filter`.
+pub(crate) fn for_each_bounded_line<R, E, F>(
+    mut reader: R,
+    max_line_bytes: usize,
+    mut on_line: F,
+) -> Result<(), E>
+where
+    R: BufRead,
+    E: From<IngestError>,
+    F: FnMut(BoundedLine<'_>) -> Result<(), E>,
+{
     if max_line_bytes < MIN_MAX_LINE_BYTES {
-        return Err(IngestError::InvalidMaxLineBytes(max_line_bytes));
+        return Err(IngestError::InvalidMaxLineBytes(max_line_bytes).into());
     }
 
-    let mut inspected = 0_u64;
     let mut line_buf = Vec::with_capacity(4096.min(max_line_bytes));
     let mut oversized = false;
 
     loop {
-        let available = reader.fill_buf()?;
+        let available = reader.fill_buf().map_err(IngestError::from)?;
         if available.is_empty() {
             if oversized {
-                analyzer.record_malformed();
-                inspected += 1;
-            } else if !line_buf.is_empty() {
-                inspected += process_buffered_line(&line_buf, analyzer);
+                on_line(BoundedLine::Oversized)?;
+            } else {
+                dispatch_buffered(&line_buf, &mut on_line)?;
             }
             break;
         }
@@ -111,33 +110,79 @@ pub fn ingest_ndjson_reader<R: BufRead>(
 
         if hit_newline {
             if oversized {
-                analyzer.record_malformed();
-                inspected += 1;
+                on_line(BoundedLine::Oversized)?;
                 oversized = false;
             } else {
-                inspected += process_buffered_line(&line_buf, analyzer);
+                dispatch_buffered(&line_buf, &mut on_line)?;
             }
             line_buf.clear();
         }
     }
 
-    Ok(inspected)
+    Ok(())
 }
 
-fn process_buffered_line(buf: &[u8], analyzer: &mut FinOpsAnalyzer) -> u64 {
+fn dispatch_buffered<E, F>(buf: &[u8], on_line: &mut F) -> Result<(), E>
+where
+    F: FnMut(BoundedLine<'_>) -> Result<(), E>,
+{
     let trimmed = trim_ascii_whitespace(buf);
     if trimmed.is_empty() {
-        return 0;
+        return Ok(());
+    }
+    match std::str::from_utf8(trimmed) {
+        Ok(line) => on_line(BoundedLine::Valid(line)),
+        Err(_) => on_line(BoundedLine::InvalidUtf8),
+    }
+}
+
+/// Faz parsing de uma linha JSON retornando tanto o objeto JSON original quanto o `LogEvent`.
+pub(crate) fn parse_ndjson_with_map(
+    line: &str,
+) -> Option<(serde_json::Map<String, Value>, LogEvent)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
     }
 
-    match std::str::from_utf8(trimmed)
-        .ok()
-        .and_then(parse_ndjson_line)
-    {
-        Some(event) => analyzer.ingest(&event),
-        None => analyzer.record_malformed(),
+    let Value::Object(map) = serde_json::from_str::<Value>(trimmed).ok()? else {
+        return None;
+    };
+
+    let event = map_to_log_event(&map, trimmed.len());
+    Some((map, event))
+}
+
+fn map_to_log_event(map: &serde_json::Map<String, Value>, raw_bytes: usize) -> LogEvent {
+    let message = find_string_field(map, MESSAGE_KEYS).unwrap_or_default();
+    let severity = find_string_field(map, LEVEL_KEYS)
+        .and_then(|lvl| Severity::parse(&lvl))
+        .unwrap_or(Severity::Info);
+    let service = find_string_field(map, SERVICE_KEYS)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_owned());
+    let timestamp_ms = find_timestamp_ms(map);
+
+    let mut attributes = Vec::new();
+    for (key, val) in map {
+        if is_core_field(key) {
+            continue;
+        }
+        let byte_len = key.len() + 3 + serialized_byte_len(val);
+        attributes.push(AttributeSize {
+            key: key.clone(),
+            byte_len,
+        });
     }
-    1
+
+    LogEvent {
+        timestamp_ms,
+        service,
+        severity,
+        message,
+        raw_bytes,
+        attributes,
+    }
 }
 
 fn trim_ascii_whitespace(mut slice: &[u8]) -> &[u8] {
