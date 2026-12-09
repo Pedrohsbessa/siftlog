@@ -51,4 +51,7 @@ curl -s http://127.0.0.1:8080/metrics
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+
+# Laboratório E2E completo em Docker (18 cenários: segurança, 50k logs, caos, 429, SIGTERM e replay HTTP)
+./e2e/run-e2e.sh
 ```

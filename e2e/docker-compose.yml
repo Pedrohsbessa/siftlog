@@ -1,0 +1,120 @@
+services:
+  mock-sink:
+    build:
+      context: ./mock-sink
+    container_name: siftlog-e2e-sink
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+    ports:
+      - "127.0.0.1:19000:9000"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9000/healthz || exit 1"]
+      interval: 1s
+      timeout: 2s
+      retries: 15
+
+  siftlog-proxy:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: siftlog-e2e-proxy
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 64m
+    environment:
+      SIFTLOG_API_KEY: "siftlog-e2e-secret-2026"
+    command:
+      - proxy
+      - --listen
+      - "0.0.0.0:8080"
+      - --upstream
+      - "http://mock-sink:9000/intake"
+      - --webhook-url
+      - "http://mock-sink:9000/webhook"
+      - --archive-dir
+      - "/var/lib/siftlog/archive"
+      - --segment-events
+      - "10000"
+      - --window-secs
+      - "2"
+      - --spike-bucket-secs
+      - "3"
+      - --spike-cap
+      - "2400"
+      - --alert-cooldown-secs
+      - "30"
+      - --drop-attr
+      - "captured_headers"
+      - --drop-attr
+      - "docker_labels"
+      - --max-clusters
+      - "500"
+      - --vendor
+      - "datadog"
+    volumes:
+      - siftlog_archive:/var/lib/siftlog/archive
+    ports:
+      - "127.0.0.1:18080:8080"
+    depends_on:
+      mock-sink:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/healthz || exit 1"]
+      interval: 1s
+      timeout: 2s
+      retries: 15
+
+  siftlog-tight:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: siftlog-e2e-tight
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 64m
+    command:
+      - proxy
+      - --listen
+      - "0.0.0.0:8080"
+      - --upstream
+      - "http://mock-sink:9000/intake"
+      - --upstream-format
+      - "json-array"
+      - --archive-dir
+      - "/var/lib/siftlog/archive"
+      - --segment-events
+      - "500"
+      - --window-secs
+      - "60"
+      - --queue-capacity
+      - "1"
+      - --max-body-kb
+      - "2"
+      - --max-clusters
+      - "200"
+    volumes:
+      - siftlog_tight_archive:/var/lib/siftlog/archive
+    ports:
+      - "127.0.0.1:18081:8080"
+    depends_on:
+      mock-sink:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/healthz || exit 1"]
+      interval: 1s
+      timeout: 2s
+      retries: 15
+
+volumes:
+  siftlog_archive:
+  siftlog_tight_archive:
