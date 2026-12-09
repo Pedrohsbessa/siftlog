@@ -175,6 +175,15 @@ pub(crate) struct ProxyArgs {
     /// Formato dos micro-batches enviados ao upstream.
     #[arg(long, value_enum, default_value_t = UpstreamFormatArg::Ndjson)]
     pub upstream_format: UpstreamFormatArg,
+    /// Chave de API enviada ao backend upstream (ou defina `SIFTLOG_UPSTREAM_API_KEY`).
+    #[arg(long)]
+    pub upstream_api_key: Option<String>,
+    /// Cabeçalho usado na autenticação do upstream (`dd-api-key`, `bearer` ou nome de header HTTP).
+    #[arg(long, default_value = "dd-api-key")]
+    pub upstream_auth_header: String,
+    /// Comprime micro-batches enviados ao upstream com `Content-Encoding: gzip`.
+    #[arg(long, default_value_t = false)]
+    pub upstream_gzip: bool,
     /// URL de webhook (Slack/Discord/HTTP) para alertas do *Spike Circuit Breaker*.
     #[arg(long)]
     pub webhook_url: Option<String>,

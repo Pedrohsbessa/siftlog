@@ -1,7 +1,7 @@
 use std::fmt;
 use std::hint::black_box;
 
-use axum::http::{HeaderMap, header};
+use axum::http::{HeaderMap, HeaderName, header};
 
 /// Chave de API com `Debug` redigido e comparação em tempo constante contra *timing attacks*.
 #[derive(Clone)]
@@ -25,6 +25,64 @@ impl ApiKey {
     /// Compara o segredo em tempo constante (sem curto-circuito no primeiro byte diferente).
     pub fn matches(&self, candidate: &str) -> bool {
         constant_time_eq(self.secret.as_bytes(), candidate.as_bytes())
+    }
+
+    /// Exposição controlada apenas dentro da crate `adapters` para montar headers de saída.
+    pub(crate) fn as_str(&self) -> &str {
+        &self.secret
+    }
+}
+
+/// Estratégia de autenticação usada pelo Forwarder ao chamar o backend upstream.
+#[derive(Clone)]
+pub enum UpstreamAuth {
+    /// Envia `DD-API-KEY: <secret>` (padrão Datadog Logs Intake).
+    DatadogApiKey(ApiKey),
+    /// Envia `Authorization: Bearer <secret>`.
+    Bearer(ApiKey),
+    /// Envia `<header_name>: <secret>`.
+    CustomHeader { name: HeaderName, key: ApiKey },
+}
+
+impl UpstreamAuth {
+    /// Constrói `UpstreamAuth` a partir do nome do header (`dd-api-key`, `bearer` ou header HTTP válido).
+    pub fn from_header_spec(header_spec: &str, key: ApiKey) -> Result<Self, String> {
+        let trimmed = header_spec.trim();
+        if trimmed.eq_ignore_ascii_case("dd-api-key") {
+            return Ok(Self::DatadogApiKey(key));
+        }
+        if trimmed.eq_ignore_ascii_case("bearer") || trimmed.eq_ignore_ascii_case("authorization") {
+            return Ok(Self::Bearer(key));
+        }
+        let name = HeaderName::from_bytes(trimmed.as_bytes())
+            .map_err(|_| format!("nome de header HTTP inválido: '{trimmed}'"))?;
+        Ok(Self::CustomHeader { name, key })
+    }
+
+    /// Retorna o par `(HeaderName, valor)` pronto para injeção na requisição HTTP de saída.
+    pub fn header_pair(&self) -> (HeaderName, String) {
+        match self {
+            Self::DatadogApiKey(key) => (
+                HeaderName::from_static("dd-api-key"),
+                key.as_str().to_owned(),
+            ),
+            Self::Bearer(key) => (header::AUTHORIZATION, format!("Bearer {}", key.as_str())),
+            Self::CustomHeader { name, key } => (name.clone(), key.as_str().to_owned()),
+        }
+    }
+}
+
+impl fmt::Debug for UpstreamAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DatadogApiKey(_) => f.write_str("UpstreamAuth::DatadogApiKey(\"[REDACTED]\")"),
+            Self::Bearer(_) => f.write_str("UpstreamAuth::Bearer(\"[REDACTED]\")"),
+            Self::CustomHeader { name, .. } => f
+                .debug_struct("UpstreamAuth::CustomHeader")
+                .field("name", name)
+                .field("key", &"[REDACTED]")
+                .finish(),
+        }
     }
 }
 
@@ -112,5 +170,31 @@ mod tests {
             HeaderValue::from_static("Basic dXNlcjpwYXNz"),
         );
         assert_eq!(extract_api_key(&h_invalid), None);
+    }
+
+    #[test]
+    fn upstream_auth_formats_headers_and_redacts_debug() {
+        let key = ApiKey::new("dd_live_secret_999").unwrap();
+
+        let dd = UpstreamAuth::DatadogApiKey(key.clone());
+        let (name, val) = dd.header_pair();
+        assert_eq!(name.as_str(), "dd-api-key");
+        assert_eq!(val, "dd_live_secret_999");
+        assert!(!format!("{dd:?}").contains("dd_live_secret_999"));
+
+        let bearer = UpstreamAuth::Bearer(key.clone());
+        let (b_name, b_val) = bearer.header_pair();
+        assert_eq!(b_name, header::AUTHORIZATION);
+        assert_eq!(b_val, "Bearer dd_live_secret_999");
+        assert!(!format!("{bearer:?}").contains("dd_live_secret_999"));
+
+        let custom = UpstreamAuth::CustomHeader {
+            name: HeaderName::from_static("x-api-key"),
+            key,
+        };
+        let (c_name, c_val) = custom.header_pair();
+        assert_eq!(c_name.as_str(), "x-api-key");
+        assert_eq!(c_val, "dd_live_secret_999");
+        assert!(!format!("{custom:?}").contains("dd_live_secret_999"));
     }
 }

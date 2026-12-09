@@ -2,6 +2,7 @@
 """Suíte ostensiva de 18 cenários E2E, Stress, Segurança e Caos para o siftlog em Docker."""
 
 import concurrent.futures
+import gzip
 import json
 import os
 import re
@@ -659,12 +660,79 @@ def s18():
     return f"{stats['rehydrated_records']} eventos FATAL (.saker.vault) reidratados via HTTP JSON-Array"
 
 
+# ==============================================================================
+# BLOCO 7 — INGESTÃO GZIP + ANTI-ZIP-BOMB & UPSTREAM GZIP + AUTH (GAP 1)
+# ==============================================================================
+
+
+@scenario(19, "Ingestão Content-Encoding: gzip + Anti-Zip-Bomb (413) + Corrupt (400) + 415")
+def s19():
+    auth = {"Authorization": f"Bearer {API_KEY}"}
+
+    # 1. Payload Gzip válido -> 202
+    raw = "\n".join(
+        [
+            '{"service":"gz-e2e","level":"FATAL","message":"gzip batch line 1"}',
+            '{"service":"gz-e2e","level":"FATAL","message":"gzip batch line 2"}',
+        ]
+    ).encode("utf-8")
+    gz_ok = gzip.compress(raw)
+    st_ok, _, body = req(
+        f"{PROXY_URL}/v1/logs",
+        method="POST",
+        data=gz_ok,
+        headers={**auth, "Content-Encoding": "gzip"},
+    )
+    assert st_ok == 202, f"valid gzip expected 202, got {st_ok}"
+    assert json.loads(body)["accepted_events"] == 2
+
+    # 2. Zip-Bomb em siftlog-tight (max_body_kb=2 -> max_decompressed=8 KiB): envia ~200B que viram 64 KiB -> 413!
+    gz_bomb = gzip.compress(b"A" * (64 * 1024), compresslevel=9)
+    assert len(gz_bomb) < 512
+    st_bomb, _, _ = req(
+        f"{TIGHT_URL}/v1/logs",
+        method="POST",
+        data=gz_bomb,
+        headers={"Content-Encoding": "gzip"},
+    )
+    assert st_bomb == 413, f"zip bomb expected 413, got {st_bomb}"
+
+    # 3. Gzip corrompido -> 400
+    st_bad, _, _ = req(
+        f"{PROXY_URL}/v1/logs",
+        method="POST",
+        data=b"corrupt-gzip-bytes",
+        headers={**auth, "Content-Encoding": "gzip"},
+    )
+    assert st_bad == 400, f"corrupt gzip expected 400, got {st_bad}"
+
+    # 4. Content-Encoding não suportado -> 415
+    st_415, _, _ = req(
+        f"{PROXY_URL}/v1/logs",
+        method="POST",
+        data=b"hello",
+        headers={**auth, "Content-Encoding": "br"},
+    )
+    assert st_415 == 415, f"unsupported encoding expected 415, got {st_415}"
+    return f"gzip=202, zip-bomb({len(gz_bomb)}B->64KiB)=413, corrupt=400, br=415"
+
+
+@scenario(20, "Upstream Auth (DD-API-KEY via env) + --upstream-gzip verificados no mock-sink")
+def s20():
+    time.sleep(0.8)
+    stats = get_json(f"{SINK_URL}/stats")
+    assert stats["gzipped_requests"] >= 1, f"expected gzipped upstream requests, got {stats}"
+    assert stats["upstream_auth_ok"] >= 1, f"expected DD-API-KEY verified at sink, got {stats}"
+    return f"upstream gzipped_reqs={stats['gzipped_requests']}, DD-API-KEY validado={stats['upstream_auth_ok']}"
+
+
 def main():
     print("==========================================================================")
-    print("  siftlog — Suíte Ostensiva E2E, Stress, Segurança & Caos (18 Cenários)")
+    print("  siftlog — Suíte Ostensiva E2E, Stress, Segurança & Caos (20 Cenários)")
     print("==========================================================================")
     scenarios = [
         s01, s02, s03, s04, s05, s06,
+        s19, s20,
         s07, s08, s09,
         s10, s11,
         s12, s13, s14,

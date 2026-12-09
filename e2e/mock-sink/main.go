@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -21,13 +22,15 @@ type ChaosConfig struct {
 }
 
 type Store struct {
-	mu          sync.Mutex
-	intake      []map[string]any
-	webhooks    []map[string]any
-	rehydrated  []map[string]any
-	intakeReqs  int
-	failedReqs  int
-	chaos       ChaosConfig
+	mu              sync.Mutex
+	intake          []map[string]any
+	webhooks        []map[string]any
+	rehydrated      []map[string]any
+	intakeReqs      int
+	failedReqs      int
+	gzippedReqs     int
+	upstreamAuthOk  int
+	chaos           ChaosConfig
 }
 
 func (s *Store) reset() {
@@ -38,6 +41,8 @@ func (s *Store) reset() {
 	s.rehydrated = nil
 	s.intakeReqs = 0
 	s.failedReqs = 0
+	s.gzippedReqs = 0
+	s.upstreamAuthOk = 0
 	s.chaos = ChaosConfig{}
 }
 
@@ -108,11 +113,30 @@ func main() {
 	})
 
 	mux.HandleFunc("/intake", func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(io.LimitReader(r.Body, 16*1024*1024))
+		rawBody, err := io.ReadAll(io.LimitReader(r.Body, 16*1024*1024))
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+
+		isGzipped := strings.EqualFold(strings.TrimSpace(r.Header.Get("Content-Encoding")), "gzip")
+		body := rawBody
+		if isGzipped {
+			gz, err := gzip.NewReader(bytes.NewReader(rawBody))
+			if err != nil {
+				http.Error(w, "invalid gzip", http.StatusBadRequest)
+				return
+			}
+			body, err = io.ReadAll(io.LimitReader(gz, 32*1024*1024))
+			_ = gz.Close()
+			if err != nil {
+				http.Error(w, "gzip read error", http.StatusBadRequest)
+				return
+			}
+		}
+
+		expectedKey := os.Getenv("EXPECTED_UPSTREAM_API_KEY")
+		authMatched := expectedKey != "" && r.Header.Get("DD-API-KEY") == expectedKey
 
 		store.mu.Lock()
 		delayMs := store.chaos.DelayMs
@@ -142,6 +166,12 @@ func main() {
 		records := parseRecords(body)
 		store.mu.Lock()
 		store.intakeReqs++
+		if isGzipped {
+			store.gzippedReqs++
+		}
+		if authMatched {
+			store.upstreamAuthOk++
+		}
 		store.intake = append(store.intake, records...)
 		store.mu.Unlock()
 
@@ -218,6 +248,8 @@ func main() {
 		resp := map[string]any{
 			"intake_requests":     store.intakeReqs,
 			"failed_requests":     store.failedReqs,
+			"gzipped_requests":    store.gzippedReqs,
+			"upstream_auth_ok":    store.upstreamAuthOk,
 			"intake_records":      len(store.intake),
 			"summaries":           summaries,
 			"summary_event_count": int64(summaryTotalCount),

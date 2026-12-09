@@ -9,6 +9,8 @@ services:
     security_opt:
       - no-new-privileges:true
     mem_limit: 128m
+    environment:
+      EXPECTED_UPSTREAM_API_KEY: "dd-upstream-secret-2026"
     ports:
       - "127.0.0.1:19000:9000"
     healthcheck:
@@ -30,12 +32,14 @@ services:
     mem_limit: 64m
     environment:
       SIFTLOG_API_KEY: "siftlog-e2e-secret-2026"
+      SIFTLOG_UPSTREAM_API_KEY: "dd-upstream-secret-2026"
     command:
       - proxy
       - --listen
       - "0.0.0.0:8080"
       - --upstream
       - "http://mock-sink:9000/intake"
+      - --upstream-gzip
       - --webhook-url
       - "http://mock-sink:9000/webhook"
       - --archive-dir

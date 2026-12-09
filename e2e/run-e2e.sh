@@ -24,5 +24,5 @@ docker compose -f "${COMPOSE_FILE}" down -v --remove-orphans >/dev/null 2>&1 || 
 echo "[e2e] Construindo imagens e subindo laboratório hardened..."
 docker compose -f "${COMPOSE_FILE}" up -d --build --wait
 
-echo "[e2e] Executando 18 cenários ostensivos..."
+echo "[e2e] Executando suíte ostensiva E2E..."
 python3 "${SCRIPT_DIR}/suite.py"

@@ -10,7 +10,7 @@ use siftlog_adapters::archive::{
 use siftlog_adapters::filter::{FilterError, FilterOptions, filter_ndjson_stream};
 use siftlog_adapters::generator::{GeneratorError, write_synthetic_logs};
 use siftlog_adapters::ndjson::{DEFAULT_MAX_LINE_BYTES, ingest_ndjson_reader};
-use siftlog_adapters::proxy::auth::ApiKey;
+use siftlog_adapters::proxy::auth::{ApiKey, UpstreamAuth};
 use siftlog_adapters::proxy::pipeline::UpstreamFormat;
 use siftlog_adapters::proxy::{ProxyConfig, start_proxy};
 use siftlog_core::analyzer::{AnalyzerConfig, FinOpsAnalyzer};
@@ -150,47 +150,9 @@ pub(crate) fn run_filter(args: &FilterArgs) -> Result<()> {
 
 pub(crate) fn run_proxy(args: &ProxyArgs) -> Result<()> {
     let pricing = resolve_pricing(args.vendor, args.price_per_gb, args.price_per_million)?;
-    let window_ms = i64::try_from(args.window_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
-    let bucket_ms = i64::try_from(args.spike_bucket_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
-    let alert_cooldown_ms =
-        i64::try_from(args.alert_cooldown_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
-
-    let api_key = resolve_api_key(args.api_key.as_deref())?;
-    let auth_enabled = api_key.is_some();
-    let archive = args
-        .archive_dir
-        .as_deref()
-        .map(|dir| build_archive_config(dir, args.segment_events));
-
-    let config = ProxyConfig {
-        bind_addr: args.listen,
-        reducer: ReducerConfig {
-            drain: DrainConfig {
-                max_clusters: args.max_clusters,
-                ..DrainConfig::default()
-            },
-            spike: SpikeConfig {
-                bucket_ms,
-                hard_cap_per_bucket: args.spike_cap,
-                spike_multiplier: args.spike_multiplier,
-                alert_cooldown_ms,
-                ..SpikeConfig::default()
-            },
-            window_ms,
-            ..ReducerConfig::default()
-        },
-        pricing: pricing.clone(),
-        drop_attributes: args.drop_attrs.clone(),
-        upstream_url: args.upstream.clone(),
-        upstream_format: map_upstream_format(args.upstream_format),
-        webhook_url: args.webhook_url.clone(),
-        api_key,
-        archive,
-        queue_capacity: args.queue_capacity,
-        max_body_bytes: args.max_body_kb.saturating_mul(1024),
-        flush_interval: Duration::from_secs(args.window_secs.clamp(1, 5)),
-        ..ProxyConfig::default()
-    };
+    let config = build_proxy_config(args, &pricing)?;
+    let auth_enabled = config.api_key.is_some();
+    let upstream_auth_enabled = config.upstream_auth.is_some();
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -211,7 +173,15 @@ pub(crate) fn run_proxy(args: &ProxyArgs) -> Result<()> {
         eprintln!("==========================================================================");
         eprintln!("  Ingestão   : http://{addr}/v1/logs  |  http://{addr}/api/v2/logs");
         eprintln!("  Métricas   : http://{addr}/metrics  |  Health: http://{addr}/healthz");
-        eprintln!("  Upstream   : {upstream_label}");
+        eprintln!(
+            "  Upstream   : {upstream_label} (gzip={}, auth={})",
+            args.upstream_gzip,
+            if upstream_auth_enabled {
+                args.upstream_auth_header.as_str()
+            } else {
+                "off"
+            }
+        );
         eprintln!("  Archive    : {archive_label}");
         eprintln!(
             "  Segurança  : {}",
@@ -249,6 +219,53 @@ pub(crate) fn run_proxy(args: &ProxyArgs) -> Result<()> {
             final_snap.spike_alerts,
         );
         Ok(())
+    })
+}
+
+fn build_proxy_config(args: &ProxyArgs, pricing: &PricingProfile) -> Result<ProxyConfig> {
+    let window_ms = i64::try_from(args.window_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
+    let bucket_ms = i64::try_from(args.spike_bucket_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
+    let alert_cooldown_ms =
+        i64::try_from(args.alert_cooldown_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
+
+    let api_key = resolve_api_key(args.api_key.as_deref())?;
+    let upstream_auth =
+        resolve_upstream_auth(args.upstream_api_key.as_deref(), &args.upstream_auth_header)?;
+    let archive = args
+        .archive_dir
+        .as_deref()
+        .map(|dir| build_archive_config(dir, args.segment_events));
+
+    Ok(ProxyConfig {
+        bind_addr: args.listen,
+        reducer: ReducerConfig {
+            drain: DrainConfig {
+                max_clusters: args.max_clusters,
+                ..DrainConfig::default()
+            },
+            spike: SpikeConfig {
+                bucket_ms,
+                hard_cap_per_bucket: args.spike_cap,
+                spike_multiplier: args.spike_multiplier,
+                alert_cooldown_ms,
+                ..SpikeConfig::default()
+            },
+            window_ms,
+            ..ReducerConfig::default()
+        },
+        pricing: pricing.clone(),
+        drop_attributes: args.drop_attrs.clone(),
+        upstream_url: args.upstream.clone(),
+        upstream_format: map_upstream_format(args.upstream_format),
+        upstream_auth,
+        upstream_gzip: args.upstream_gzip,
+        webhook_url: args.webhook_url.clone(),
+        api_key,
+        archive,
+        queue_capacity: args.queue_capacity,
+        max_body_bytes: args.max_body_kb.saturating_mul(1024),
+        flush_interval: Duration::from_secs(args.window_secs.clamp(1, 5)),
+        ..ProxyConfig::default()
     })
 }
 
@@ -344,6 +361,27 @@ fn resolve_api_key(cli_value: Option<&str>) -> Result<Option<ApiKey>> {
         bail!("API key configurada (via --api-key ou SIFTLOG_API_KEY) não pode ser vazia");
     };
     Ok(Some(key))
+}
+
+fn resolve_upstream_auth(
+    cli_value: Option<&str>,
+    header_spec: &str,
+) -> Result<Option<UpstreamAuth>> {
+    let raw = match cli_value {
+        Some(v) => Some(v.to_owned()),
+        None => std::env::var("SIFTLOG_UPSTREAM_API_KEY").ok(),
+    };
+    let Some(secret) = raw else {
+        return Ok(None);
+    };
+    let Some(key) = ApiKey::new(secret) else {
+        bail!(
+            "chave de upstream (via --upstream-api-key ou SIFTLOG_UPSTREAM_API_KEY) não pode ser vazia"
+        );
+    };
+    UpstreamAuth::from_header_spec(header_spec, key)
+        .map(Some)
+        .map_err(|msg| anyhow::anyhow!(msg))
 }
 
 async fn wait_for_shutdown_signal() {

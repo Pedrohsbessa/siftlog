@@ -1,13 +1,15 @@
+use std::io::Read as _;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Request, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use flate2::read::GzDecoder;
 use serde::Serialize;
 use serde_json::Value;
 use siftlog_core::pricing::PricingProfile;
@@ -24,6 +26,7 @@ pub(crate) struct HttpState {
     pub ingest_tx: mpsc::Sender<IngestBatch>,
     pub queue_capacity: usize,
     pub max_line_bytes: usize,
+    pub max_decompressed_bytes: usize,
     pub metrics: Arc<ProxyMetrics>,
     pub pricing: Arc<PricingProfile>,
     pub api_key: Option<Arc<ApiKey>>,
@@ -110,20 +113,50 @@ async fn prometheus_metrics(State(state): State<HttpState>) -> Response {
     response
 }
 
-async fn ingest_logs(State(state): State<HttpState>, body: Bytes) -> Response {
-    let Ok(text) = std::str::from_utf8(&body) else {
+async fn ingest_logs(State(state): State<HttpState>, headers: HeaderMap, body: Bytes) -> Response {
+    let raw_bytes = match decode_content_encoding(&headers, &body, state.max_decompressed_bytes) {
+        Ok(decoded) => decoded,
+        Err(DecodeBodyError::DecompressedTooLarge) => {
+            state
+                .metrics
+                .malformed_lines
+                .fetch_add(1, Ordering::Relaxed);
+            return json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "decompressed_payload_too_large",
+                "payload descomprimido excedeu o limite anti-Zip-Bomb",
+            );
+        }
+        Err(DecodeBodyError::InvalidGzip) => {
+            state
+                .metrics
+                .malformed_lines
+                .fetch_add(1, Ordering::Relaxed);
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_gzip",
+                "falha ao descomprimir corpo Content-Encoding: gzip",
+            );
+        }
+        Err(DecodeBodyError::UnsupportedEncoding) => {
+            return json_error(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "unsupported_content_encoding",
+                "Content-Encoding suportado: identity ou gzip",
+            );
+        }
+    };
+
+    let Ok(text) = std::str::from_utf8(&raw_bytes) else {
         state
             .metrics
             .malformed_lines
             .fetch_add(1, Ordering::Relaxed);
-        return (
+        return json_error(
             StatusCode::BAD_REQUEST,
-            axum::Json(ErrorBody {
-                error: "invalid_utf8",
-                message: "payload deve ser UTF-8 valido",
-            }),
-        )
-            .into_response();
+            "invalid_utf8",
+            "payload deve ser UTF-8 valido",
+        );
     };
 
     let (batch, malformed) = parse_payload(text, state.max_line_bytes);
@@ -135,24 +168,22 @@ async fn ingest_logs(State(state): State<HttpState>, body: Bytes) -> Response {
     }
 
     if batch.is_empty() {
-        if malformed > 0 {
-            return (
+        return if malformed > 0 {
+            json_error(
                 StatusCode::BAD_REQUEST,
-                axum::Json(ErrorBody {
-                    error: "invalid_payload",
-                    message: "nenhum objeto de log JSON valido encontrado no payload",
+                "invalid_payload",
+                "nenhum objeto de log JSON valido encontrado no payload",
+            )
+        } else {
+            (
+                StatusCode::ACCEPTED,
+                axum::Json(IngestAck {
+                    accepted_events: 0,
+                    malformed_lines: 0,
                 }),
             )
-                .into_response();
-        }
-        return (
-            StatusCode::ACCEPTED,
-            axum::Json(IngestAck {
-                accepted_events: 0,
-                malformed_lines: 0,
-            }),
-        )
-            .into_response();
+                .into_response()
+        };
     }
 
     let accepted_events = batch.len();
@@ -170,27 +201,63 @@ async fn ingest_logs(State(state): State<HttpState>, body: Bytes) -> Response {
                 .metrics
                 .backpressure_rejections
                 .fetch_add(1, Ordering::Relaxed);
-            let mut resp = (
+            let mut resp = json_error(
                 StatusCode::TOO_MANY_REQUESTS,
-                axum::Json(ErrorBody {
-                    error: "queue_full",
-                    message: "backpressure ativo; tente novamente em instantes",
-                }),
-            )
-                .into_response();
+                "queue_full",
+                "backpressure ativo; tente novamente em instantes",
+            );
             resp.headers_mut()
                 .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
             resp
         }
-        Err(TrySendError::Closed(_)) => (
+        Err(TrySendError::Closed(_)) => json_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            axum::Json(ErrorBody {
-                error: "shutting_down",
-                message: "proxy em processo de desligamento",
-            }),
-        )
-            .into_response(),
+            "shutting_down",
+            "proxy em processo de desligamento",
+        ),
     }
+}
+
+fn json_error(status: StatusCode, error: &'static str, message: &'static str) -> Response {
+    (status, axum::Json(ErrorBody { error, message })).into_response()
+}
+
+enum DecodeBodyError {
+    DecompressedTooLarge,
+    InvalidGzip,
+    UnsupportedEncoding,
+}
+
+fn decode_content_encoding<'a>(
+    headers: &HeaderMap,
+    body: &'a Bytes,
+    max_decompressed_bytes: usize,
+) -> Result<std::borrow::Cow<'a, [u8]>, DecodeBodyError> {
+    let Some(enc_val) = headers.get(header::CONTENT_ENCODING) else {
+        return Ok(std::borrow::Cow::Borrowed(body.as_ref()));
+    };
+    let Ok(enc) = enc_val.to_str() else {
+        return Err(DecodeBodyError::UnsupportedEncoding);
+    };
+    let trimmed = enc.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("identity") {
+        return Ok(std::borrow::Cow::Borrowed(body.as_ref()));
+    }
+    if !trimmed.eq_ignore_ascii_case("gzip") && !trimmed.eq_ignore_ascii_case("x-gzip") {
+        return Err(DecodeBodyError::UnsupportedEncoding);
+    }
+
+    let limit = (max_decompressed_bytes as u64).saturating_add(1);
+    let mut decoder = GzDecoder::new(body.as_ref()).take(limit);
+    let mut out = Vec::with_capacity(body.len().saturating_mul(2).min(max_decompressed_bytes));
+    decoder
+        .read_to_end(&mut out)
+        .map_err(|_| DecodeBodyError::InvalidGzip)?;
+
+    if out.len() > max_decompressed_bytes {
+        return Err(DecodeBodyError::DecompressedTooLarge);
+    }
+    Ok(std::borrow::Cow::Owned(out))
 }
 
 fn parse_payload(text: &str, max_line_bytes: usize) -> (IngestBatch, u64) {
@@ -277,6 +344,7 @@ mod tests {
                 ingest_tx: tx,
                 queue_capacity: 1,
                 max_line_bytes: 1024,
+                max_decompressed_bytes: 16 * 1024,
                 metrics: Arc::clone(&metrics),
                 pricing: Arc::new(PricingProfile::for_vendor(Vendor::Datadog)),
                 api_key: None,

@@ -1,8 +1,11 @@
 use std::collections::HashSet;
+use std::io::Write as _;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use serde::Serialize;
 use siftlog_core::model::LogEvent;
 use siftlog_core::ports::{AggregatedSummary, AlertNotifier, SpikeAlert, SpikeReason, SystemClock};
@@ -11,6 +14,7 @@ use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 
 use crate::archive::FlightRecorder;
+use crate::proxy::auth::UpstreamAuth;
 use crate::proxy::metrics::ProxyMetrics;
 
 /// Formato de serialização usado pelo Forwarder ao enviar micro-batches ao upstream.
@@ -52,6 +56,8 @@ pub(crate) enum AlertTarget {
 pub(crate) struct ForwarderConfig {
     pub target: ForwardTarget,
     pub upstream_format: UpstreamFormat,
+    pub upstream_auth: Option<UpstreamAuth>,
+    pub upstream_gzip: bool,
     pub batch_max_records: usize,
     pub batch_flush_interval: Duration,
     pub request_timeout: Duration,
@@ -304,8 +310,17 @@ async fn flush_upstream(
     buffer: &mut Vec<OutboundLine>,
     metrics: &ProxyMetrics,
 ) {
-    let (body, content_type) = encode_batch(buffer, config.upstream_format);
+    let (raw_body, content_type) = encode_batch(buffer, config.upstream_format);
     buffer.clear();
+
+    let (body, is_gzipped) = if config.upstream_gzip {
+        match gzip_bytes(&raw_body) {
+            Ok(compressed) => (compressed, true),
+            Err(_) => (raw_body, false),
+        }
+    } else {
+        (raw_body, false)
+    };
 
     let url = match &config.target {
         ForwardTarget::Discard => return,
@@ -323,15 +338,21 @@ async fn flush_upstream(
         return;
     };
 
+    let auth_header = config.upstream_auth.as_ref().map(UpstreamAuth::header_pair);
+
     // Retry curto para falhas transitórias sem travar o pipeline.
     let backoffs = [Duration::from_millis(50), Duration::from_millis(150)];
     for attempt in 0..=backoffs.len() {
-        let resp = http
+        let mut req = http
             .post(url)
-            .header(reqwest::header::CONTENT_TYPE, content_type)
-            .body(body.clone())
-            .send()
-            .await;
+            .header(reqwest::header::CONTENT_TYPE, content_type);
+        if is_gzipped {
+            req = req.header(reqwest::header::CONTENT_ENCODING, "gzip");
+        }
+        if let Some((ref name, ref val)) = auth_header {
+            req = req.header(name.as_str(), val.as_str());
+        }
+        let resp = req.body(body.clone()).send().await;
 
         match resp {
             Ok(r) if r.status().is_success() => return,
@@ -348,6 +369,12 @@ async fn flush_upstream(
             }
         }
     }
+}
+
+fn gzip_bytes(input: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut encoder = GzEncoder::new(Vec::with_capacity(input.len() / 3), Compression::fast());
+    encoder.write_all(input)?;
+    encoder.finish()
 }
 
 fn encode_batch(lines: &[OutboundLine], format: UpstreamFormat) -> (Vec<u8>, &'static str) {

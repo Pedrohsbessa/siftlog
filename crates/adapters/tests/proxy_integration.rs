@@ -337,3 +337,107 @@ async fn archives_100_percent_raw_events_losslessly_while_reducing_hot_path() {
     assert!(replayed_text.contains("captured_headers"));
     assert!(replayed_text.contains("trace-49"));
 }
+
+#[tokio::test]
+async fn accepts_gzip_body_and_blocks_zip_bomb_corrupt_gzip_and_unknown_encoding() {
+    use std::io::Write as _;
+
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+
+    let proxy = build_in_memory_proxy(ProxyConfig {
+        max_body_bytes: 1024,
+        ..Default::default()
+    })
+    .unwrap();
+
+    // 1. Payload Gzip válido -> 202 Accepted
+    let raw_ndjson = [
+        r#"{"service":"gz-svc","level":"ERROR","message":"gzip ok 1"}"#,
+        r#"{"service":"gz-svc","level":"ERROR","message":"gzip ok 2"}"#,
+    ]
+    .join("\n");
+    let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+    enc.write_all(raw_ndjson.as_bytes()).unwrap();
+    let gz_valid = enc.finish().unwrap();
+
+    let ok_req = Request::builder()
+        .method("POST")
+        .uri("/v1/logs")
+        .header("content-encoding", "gzip")
+        .body(Body::from(gz_valid))
+        .unwrap();
+    assert_eq!(
+        proxy
+            .router()
+            .unwrap()
+            .oneshot(ok_req)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::ACCEPTED
+    );
+
+    // 2. Zip-Bomb: ~100 bytes comprimidos que expandem para 64 KiB (> max_decompressed = 4 * 1024 = 4 KiB) -> 413!
+    let mut bomb_enc = GzEncoder::new(Vec::new(), Compression::best());
+    bomb_enc.write_all(&vec![b'A'; 64 * 1024]).unwrap();
+    let gz_bomb = bomb_enc.finish().unwrap();
+    assert!(gz_bomb.len() < 512, "zip bomb comprimido deve ser pequeno");
+
+    let bomb_req = Request::builder()
+        .method("POST")
+        .uri("/v1/logs")
+        .header("content-encoding", "gzip")
+        .body(Body::from(gz_bomb))
+        .unwrap();
+    assert_eq!(
+        proxy
+            .router()
+            .unwrap()
+            .oneshot(bomb_req)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+
+    // 3. Gzip corrompido -> 400 Bad Request
+    let bad_gz_req = Request::builder()
+        .method("POST")
+        .uri("/v1/logs")
+        .header("content-encoding", "gzip")
+        .body(Body::from(b"not-a-gzip-stream".to_vec()))
+        .unwrap();
+    assert_eq!(
+        proxy
+            .router()
+            .unwrap()
+            .oneshot(bad_gz_req)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // 4. Content-Encoding não suportado -> 415 Unsupported Media Type
+    let unsupported_req = Request::builder()
+        .method("POST")
+        .uri("/v1/logs")
+        .header("content-encoding", "br")
+        .body(Body::from("hello"))
+        .unwrap();
+    assert_eq!(
+        proxy
+            .router()
+            .unwrap()
+            .oneshot(unsupported_req)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+
+    let (batches, _) = proxy.shutdown().await;
+    let items = decode_batches(&batches);
+    assert_eq!(items.len(), 2);
+}

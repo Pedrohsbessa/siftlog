@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::archive::{ArchiveConfig, ArchiveError, FlightRecorder};
 use crate::ndjson::DEFAULT_MAX_LINE_BYTES;
-use crate::proxy::auth::ApiKey;
+use crate::proxy::auth::{ApiKey, UpstreamAuth};
 use crate::proxy::http::{HttpState, build_router};
 use crate::proxy::metrics::{MetricsSnapshot, ProxyMetrics};
 use crate::proxy::pipeline::{
@@ -55,6 +55,10 @@ pub struct ProxyConfig {
     pub drop_attributes: Vec<String>,
     pub upstream_url: Option<String>,
     pub upstream_format: UpstreamFormat,
+    /// Autenticação opcional enviada nas chamadas HTTP ao upstream (`DD-API-KEY`, `Bearer` ou custom).
+    pub upstream_auth: Option<UpstreamAuth>,
+    /// Quando `true`, comprime micro-batches enviados ao upstream com `Content-Encoding: gzip`.
+    pub upstream_gzip: bool,
     pub webhook_url: Option<String>,
     /// API Key opcional exigida em `/v1/logs` e `/api/v2/logs` (`Bearer` ou `DD-API-KEY`).
     pub api_key: Option<ApiKey>,
@@ -77,6 +81,8 @@ impl Default for ProxyConfig {
             drop_attributes: Vec::new(),
             upstream_url: None,
             upstream_format: UpstreamFormat::Ndjson,
+            upstream_auth: None,
+            upstream_gzip: false,
             webhook_url: None,
             api_key: None,
             archive: None,
@@ -227,6 +233,8 @@ fn spawn_pipeline(
         ForwarderConfig {
             target: forward_target,
             upstream_format: config.upstream_format,
+            upstream_auth: config.upstream_auth,
+            upstream_gzip: config.upstream_gzip,
             batch_max_records: config.batch_max_records,
             batch_flush_interval: config.batch_flush_interval,
             request_timeout: Duration::from_secs(5),
@@ -245,11 +253,13 @@ fn spawn_pipeline(
         Arc::clone(&metrics),
     ));
 
+    let max_decompressed_bytes = config.max_body_bytes.saturating_mul(4);
     let router = build_router(
         HttpState {
             ingest_tx,
             queue_capacity: config.queue_capacity,
             max_line_bytes: config.max_line_bytes,
+            max_decompressed_bytes,
             metrics: Arc::clone(&metrics),
             pricing: Arc::new(config.pricing),
             api_key: config.api_key.map(Arc::new),
