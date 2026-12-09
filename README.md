@@ -31,6 +31,11 @@ cargo build --release
   --window-secs 60 \
   --drop-attr kubernetes \
   --output filtered.jsonl
+
+# Subir o proxy HTTP assíncrono (aceita NDJSON em /v1/logs e Datadog JSON Array em /api/v2/logs)
+./target/release/siftlog proxy --listen 127.0.0.1:8080 --window-secs 60 --drop-attr kubernetes
+# Consultar métricas Prometheus em tempo real:
+curl -s http://127.0.0.1:8080/metrics
 ```
 
 ## Verificação (Guardrails)

@@ -126,7 +126,41 @@ Decide o destino de cada `LogEvent` em streaming:
 
 ---
 
-## Roadmap Próximos Milestones
+## Escopo do Milestone 3 — Proxy HTTP Assíncrono (`siftlog proxy`)
 
-- **Milestone 3:** Proxy HTTP assíncrono (`axum` + `tokio`), backpressure com canais limitados, `/metrics` Prometheus / TUI `ratatui`.
+### Arquitetura Concorrente (Actor Pattern sem `Mutex`)
+
+`siftlog-core` permanece **100% síncrono e sem dependências de I/O**. Toda a camada assíncrona vive em `siftlog-adapters::proxy`:
+
+```mermaid
+flowchart LR
+    CLIENT["Clientes HTTP (NDJSON / JSON Array / Datadog)"] --> AXUM["Axum Server (/v1/logs, /api/v2/logs, /metrics, /healthz)"]
+    AXUM -->|"bounded mpsc (try_send -> 429)"| ACTOR["Reducer Actor (tokio::select! + flush timer)"]
+    ACTOR -->|"bounded mpsc"| FWD["Forwarder Task (micro-batch HTTP reqwest)"]
+    ACTOR -->|"bounded mpsc"| ALERT["Alert Task (Webhook / stderr)"]
+    ACTOR -.->|"AtomicU64 lock-free"| METRICS["ProxyMetrics (/metrics Prometheus)"]
+```
+
+### Contratos HTTP
+
+- `POST /v1/logs` e `POST /api/v2/logs` (drop-in compatível com Datadog Logs Intake):
+  - Aceita NDJSON (1 JSON por linha), JSON Array (`[{...}, {...}]`) ou objeto JSON único (`{...}`).
+  - Limite rígido de corpo via `DefaultBodyLimit` (padrão `4 MiB` -> `413 Payload Too Large`).
+  - Se a fila limitada de ingestão estiver cheia -> `429 Too Many Requests` + `Retry-After: 1` (*backpressure* explícito anti-OOM).
+  - Sucesso -> `202 Accepted` com JSON `{ "accepted_events": N, "malformed_lines": M }`.
+- `GET /healthz`: `200 OK` com status do proxy e profundidade da fila.
+- `GET /metrics`: `200 OK` (`text/plain; version=0.0.4`) em formato Prometheus expondo eventos, bytes, economia estimada em USD, spikes, rejeições por backpressure e erros de upstream.
+
+### Graceful Shutdown
+
+Ao receber `Ctrl+C` / `SIGTERM` (ou `CancellationToken` em testes):
+1. Para de aceitar novas conexões HTTP.
+2. Drena todos os lotes já enfileirados no `Reducer Actor`.
+3. Executa `reducer.flush_all()` para emitir os resumos pendentes.
+4. Aguarda o `Forwarder` enviar o último micro-batch ao upstream antes de encerrar.
+
+---
+
+## Roadmap Próximo Milestone
+
 - **Milestone 4:** *Flight Recorder* lossless em Apache Parquet + Zstd (`arrow-rs`) e comando `siftlog replay`.
