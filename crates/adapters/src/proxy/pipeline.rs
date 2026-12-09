@@ -10,6 +10,7 @@ use siftlog_core::reducer::{EventDecision, LogReducer, ReducerStats};
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 
+use crate::archive::FlightRecorder;
 use crate::proxy::metrics::ProxyMetrics;
 
 /// Formato de serialização usado pelo Forwarder ao enviar micro-batches ao upstream.
@@ -30,6 +31,7 @@ pub(crate) struct IncomingRecord {
 
 pub(crate) type IngestBatch = Vec<IncomingRecord>;
 pub(crate) type OutboundLine = Vec<u8>;
+pub(crate) type ArchiveItem = (Vec<u8>, LogEvent);
 
 /// Destino do Forwarder: HTTP real (`reqwest`), descarte local ou coletor em memória para testes.
 #[derive(Debug, Clone)]
@@ -94,12 +96,14 @@ impl AlertNotifier for ChannelNotifier {
 
 /// Actor dono exclusivo do `LogReducer<SystemClock>` (zero `Mutex` no hot path).
 /// Drena toda a fila e executa `flush_all()` automaticamente quando os senders HTTP são dropados.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_reducer_actor(
     mut reducer: LogReducer<SystemClock>,
     drop_attributes: Vec<String>,
     flush_interval: Duration,
     mut ingest_rx: mpsc::Receiver<IngestBatch>,
     outbound_tx: mpsc::Sender<OutboundLine>,
+    archive_tx: Option<mpsc::Sender<ArchiveItem>>,
     alert_tx: mpsc::Sender<SpikeAlert>,
     metrics: Arc<ProxyMetrics>,
 ) {
@@ -118,6 +122,9 @@ pub(crate) async fn run_reducer_actor(
                     break;
                 };
                 for record in batch {
+                    if let Some(tx) = archive_tx.as_ref() {
+                        let _ = tx.send((record.raw_json.clone(), record.event.clone())).await;
+                    }
                     process_incoming_record(
                         &mut reducer,
                         record,
@@ -141,6 +148,27 @@ pub(crate) async fn run_reducer_actor(
     let remaining = reducer.flush_all();
     emit_summaries(&remaining, &outbound_tx, &metrics).await;
     sync_reducer_metrics(reducer.stats(), &metrics);
+}
+
+/// Worker bloqueante dedicado (executado em `spawn_blocking`) para gravar 100% dos logs no *Flight Recorder*.
+pub(crate) fn run_archive_worker(
+    mut recorder: FlightRecorder,
+    mut archive_rx: mpsc::Receiver<ArchiveItem>,
+    metrics: &ProxyMetrics,
+) {
+    while let Some((raw, event)) = archive_rx.blocking_recv() {
+        match recorder.append(&raw, &event) {
+            Ok(_) => {
+                metrics.archive_events.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(_) => {
+                metrics.archive_errors.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    if recorder.finish().is_err() {
+        metrics.archive_errors.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 async fn process_incoming_record(

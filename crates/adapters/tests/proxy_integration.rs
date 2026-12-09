@@ -6,6 +6,8 @@ use axum::body::Body;
 use axum::http::{Request, Response, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
+use siftlog_adapters::archive::{ArchiveConfig, ReplayQuery, replay_archive};
+use siftlog_adapters::ndjson::DEFAULT_MAX_LINE_BYTES;
 use siftlog_adapters::proxy::auth::ApiKey;
 use siftlog_adapters::proxy::pipeline::UpstreamFormat;
 use siftlog_adapters::proxy::{InMemoryProxy, ProxyConfig, build_in_memory_proxy};
@@ -266,4 +268,72 @@ async fn enforces_api_key_on_ingest_routes_while_keeping_healthz_open() {
 
     let (batches, _) = proxy.shutdown().await;
     assert_eq!(decode_batches(&batches).len(), 2);
+}
+
+#[tokio::test]
+async fn archives_100_percent_raw_events_losslessly_while_reducing_hot_path() {
+    let archive_dir = tempfile::TempDir::new().unwrap();
+    let mut archive_cfg = ArchiveConfig::new(archive_dir.path());
+    archive_cfg.max_events_per_segment = 20;
+
+    let proxy = build_in_memory_proxy(ProxyConfig {
+        reducer: ReducerConfig {
+            window_ms: 60_000,
+            ..Default::default()
+        },
+        drop_attributes: vec!["captured_headers".to_owned()],
+        archive: Some(archive_cfg),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let batch: Vec<Value> = (0..50)
+        .map(|i| {
+            json!({
+                "timestamp": 1_765_230_000_000_i64 + i * 100,
+                "service": "saker-runner",
+                "level": "INFO",
+                "message": format!("Proxy captured POST /api/items/550e8400-e29b-41d4-a716-{i:012x} status=201"),
+                "captured_headers": { "x-trace": format!("trace-{i}") }
+            })
+        })
+        .collect();
+
+    let resp = send(
+        &proxy,
+        "POST",
+        "/api/v2/logs",
+        Body::from(serde_json::to_vec(&batch).unwrap()),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+
+    // Shutdown fecha e sela os segmentos .jsonl.gz atomicamente
+    let (hot_batches, _) = proxy.shutdown().await;
+    let hot_items = decode_batches(&hot_batches);
+
+    // Hot Path: apenas 2 registros (1 novidade + 1 resumo de 49 eventos), sem captured_headers!
+    assert_eq!(hot_items.len(), 2);
+    assert!(
+        hot_items
+            .iter()
+            .all(|v| v.get("captured_headers").is_none())
+    );
+
+    // Cold Path (Flight Recorder): 100% dos 50 eventos originais recuperáveis com captured_headers intactos!
+    let mut replayed = Vec::new();
+    let outcome = replay_archive(
+        archive_dir.path(),
+        &ReplayQuery::default(),
+        &mut replayed,
+        DEFAULT_MAX_LINE_BYTES,
+    )
+    .unwrap();
+    assert_eq!(outcome.segments_total, 3);
+    assert_eq!(outcome.events_matched, 50);
+
+    let replayed_text = String::from_utf8(replayed).unwrap();
+    assert_eq!(replayed_text.lines().count(), 50);
+    assert!(replayed_text.contains("captured_headers"));
+    assert!(replayed_text.contains("trace-49"));
 }

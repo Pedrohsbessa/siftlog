@@ -18,6 +18,8 @@ pub struct ProxyMetrics {
     pub backpressure_rejections: AtomicU64,
     pub upstream_errors: AtomicU64,
     pub auth_failures: AtomicU64,
+    pub archive_events: AtomicU64,
+    pub archive_errors: AtomicU64,
 }
 
 /// Snapshot imutável das métricas do proxy.
@@ -35,6 +37,8 @@ pub struct MetricsSnapshot {
     pub backpressure_rejections: u64,
     pub upstream_errors: u64,
     pub auth_failures: u64,
+    pub archive_events: u64,
+    pub archive_errors: u64,
 }
 
 impl MetricsSnapshot {
@@ -68,6 +72,8 @@ impl ProxyMetrics {
             backpressure_rejections: self.backpressure_rejections.load(Ordering::Relaxed),
             upstream_errors: self.upstream_errors.load(Ordering::Relaxed),
             auth_failures: self.auth_failures.load(Ordering::Relaxed),
+            archive_events: self.archive_events.load(Ordering::Relaxed),
+            archive_errors: self.archive_errors.load(Ordering::Relaxed),
         }
     }
 
@@ -77,79 +83,83 @@ impl ProxyMetrics {
         let savings = s.estimated_savings_usd(pricing);
         let ratio = s.byte_reduction_ratio();
 
-        let mut out = String::with_capacity(1536);
-        write_counter(
-            &mut out,
-            "siftlog_input_events_total",
-            "Total de eventos de log recebidos pelo proxy.",
-            s.input_events,
-        );
-        write_counter(
-            &mut out,
-            "siftlog_input_bytes_total",
-            "Total de bytes de log recebidos pelo proxy.",
-            s.input_bytes,
-        );
-        write_counter(
-            &mut out,
-            "siftlog_output_records_total",
-            "Total de registros emitidos ao upstream (pass-through + resumos).",
-            s.output_records,
-        );
-        write_counter(
-            &mut out,
-            "siftlog_output_bytes_total",
-            "Total de bytes emitidos ao upstream apos reducao.",
-            s.output_bytes,
-        );
-        write_counter(
-            &mut out,
-            "siftlog_aggregated_events_total",
-            "Total de eventos repetitivos absorvidos por agregacao temporal.",
-            s.aggregated_events,
-        );
-        write_counter(
-            &mut out,
-            "siftlog_emitted_summaries_total",
-            "Total de eventos resumo emitidos ao fechar janelas.",
-            s.emitted_summaries,
-        );
-        write_counter(
-            &mut out,
-            "siftlog_dropped_by_spike_total",
-            "Total de eventos descartados pela amostragem logaritmica em spikes.",
-            s.dropped_by_spike,
-        );
-        write_counter(
-            &mut out,
-            "siftlog_spike_alerts_total",
-            "Total de alertas emitidos pelo Spike Circuit Breaker.",
-            s.spike_alerts,
-        );
-        write_counter(
-            &mut out,
-            "siftlog_malformed_lines_total",
-            "Total de linhas ou payloads JSON malformados rejeitados.",
-            s.malformed_lines,
-        );
-        write_counter(
-            &mut out,
-            "siftlog_backpressure_rejections_total",
-            "Total de lotes rejeitados com HTTP 429 por fila cheia.",
-            s.backpressure_rejections,
-        );
-        write_counter(
-            &mut out,
-            "siftlog_upstream_errors_total",
-            "Total de falhas ao encaminhar micro-batches ao backend upstream.",
-            s.upstream_errors,
-        );
-        write_counter(
-            &mut out,
-            "siftlog_auth_failures_total",
-            "Total de requisicoes de ingestao rejeitadas com HTTP 401.",
-            s.auth_failures,
-        );
+        let counters = [
+            (
+                "siftlog_input_events_total",
+                "Total de eventos de log recebidos pelo proxy.",
+                s.input_events,
+            ),
+            (
+                "siftlog_input_bytes_total",
+                "Total de bytes de log recebidos pelo proxy.",
+                s.input_bytes,
+            ),
+            (
+                "siftlog_output_records_total",
+                "Total de registros emitidos ao upstream (pass-through + resumos).",
+                s.output_records,
+            ),
+            (
+                "siftlog_output_bytes_total",
+                "Total de bytes emitidos ao upstream apos reducao.",
+                s.output_bytes,
+            ),
+            (
+                "siftlog_aggregated_events_total",
+                "Total de eventos repetitivos absorvidos por agregacao temporal.",
+                s.aggregated_events,
+            ),
+            (
+                "siftlog_emitted_summaries_total",
+                "Total de eventos resumo emitidos ao fechar janelas.",
+                s.emitted_summaries,
+            ),
+            (
+                "siftlog_dropped_by_spike_total",
+                "Total de eventos descartados pela amostragem logaritmica em spikes.",
+                s.dropped_by_spike,
+            ),
+            (
+                "siftlog_spike_alerts_total",
+                "Total de alertas emitidos pelo Spike Circuit Breaker.",
+                s.spike_alerts,
+            ),
+            (
+                "siftlog_malformed_lines_total",
+                "Total de linhas ou payloads JSON malformados rejeitados.",
+                s.malformed_lines,
+            ),
+            (
+                "siftlog_backpressure_rejections_total",
+                "Total de lotes rejeitados com HTTP 429 por fila cheia.",
+                s.backpressure_rejections,
+            ),
+            (
+                "siftlog_upstream_errors_total",
+                "Total de falhas ao encaminhar micro-batches ao backend upstream.",
+                s.upstream_errors,
+            ),
+            (
+                "siftlog_auth_failures_total",
+                "Total de requisicoes de ingestao rejeitadas com HTTP 401.",
+                s.auth_failures,
+            ),
+            (
+                "siftlog_archive_events_total",
+                "Total de eventos brutos gravados no Flight Recorder lossless.",
+                s.archive_events,
+            ),
+            (
+                "siftlog_archive_errors_total",
+                "Total de erros ao gravar segmentos no Flight Recorder.",
+                s.archive_errors,
+            ),
+        ];
+
+        let mut out = String::with_capacity(2048);
+        for (name, help, val) in counters {
+            write_counter(&mut out, name, help, val);
+        }
 
         let _ = writeln!(
             out,

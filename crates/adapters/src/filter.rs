@@ -6,6 +6,7 @@ use siftlog_core::ports::{AggregatedSummary, AlertNotifier, ManualClock};
 use siftlog_core::reducer::{EventDecision, LogReducer, ReducerConfig, ReducerError, ReducerStats};
 use thiserror::Error;
 
+use crate::archive::{ArchiveConfig, ArchiveError, ArchiveStats, FlightRecorder};
 use crate::ndjson::{BoundedLine, IngestError, for_each_bounded_line, parse_ndjson_with_map};
 
 #[derive(Debug, Error)]
@@ -14,6 +15,8 @@ pub enum FilterError {
     Ingest(#[from] IngestError),
     #[error(transparent)]
     Reducer(#[from] ReducerError),
+    #[error(transparent)]
+    Archive(#[from] ArchiveError),
     #[error("erro de I/O ao escrever logs filtrados: {0}")]
     Io(#[from] io::Error),
     #[error("erro ao serializar registro filtrado: {0}")]
@@ -27,6 +30,8 @@ pub struct FilterOptions {
     pub max_line_bytes: usize,
     /// Chaves JSON de topo a remover de eventos pass-through (ex.: `kubernetes`, `captured_headers`).
     pub drop_attributes: Vec<String>,
+    /// Diretório opcional do *Flight Recorder* para arquivar 100% dos logs brutos comprimidos.
+    pub archive: Option<ArchiveConfig>,
 }
 
 /// Resultado consolidado após filtrar um stream NDJSON completo.
@@ -36,6 +41,7 @@ pub struct FilterOutcome {
     pub output_bytes: u64,
     pub malformed_lines: u64,
     pub dropped_attribute_hits: u64,
+    pub archive_stats: Option<ArchiveStats>,
 }
 
 #[derive(Serialize)]
@@ -65,6 +71,10 @@ where
     N: AlertNotifier,
 {
     let mut reducer = LogReducer::new(options.reducer, ManualClock::new(0))?;
+    let mut recorder = match &options.archive {
+        Some(cfg) => Some(FlightRecorder::open(cfg.clone())?),
+        None => None,
+    };
     let drop_set: HashSet<&str> = options.drop_attributes.iter().map(String::as_str).collect();
 
     let mut clock_initialized = false;
@@ -88,6 +98,11 @@ where
                 malformed_lines += 1;
                 return Ok(());
             };
+
+            // Cold Path lossless: arquiva 100% da linha bruta antes de reduzir ou remover atributos.
+            if let Some(rec) = recorder.as_mut() {
+                rec.append(line.as_bytes(), &event)?;
+            }
 
             advance_event_clock(reducer.clock(), event.timestamp_ms, &mut clock_initialized);
 
@@ -123,11 +138,17 @@ where
     }
     writer.flush()?;
 
+    let archive_stats = match recorder {
+        Some(rec) => Some(rec.finish()?),
+        None => None,
+    };
+
     Ok(FilterOutcome {
         stats: *reducer.stats(),
         output_bytes,
         malformed_lines,
         dropped_attribute_hits,
+        archive_stats,
     })
 }
 
@@ -208,6 +229,7 @@ mod tests {
             },
             max_line_bytes: DEFAULT_MAX_LINE_BYTES,
             drop_attributes: vec!["docker_labels".to_owned()],
+            archive: None,
         };
 
         let mut output = Vec::new();

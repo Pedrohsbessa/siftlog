@@ -2,6 +2,7 @@
 
 //! Adaptadores de entrada, saída e geração de dados do `siftlog`.
 
+pub mod archive;
 pub mod filter;
 pub mod generator;
 pub mod ndjson;
