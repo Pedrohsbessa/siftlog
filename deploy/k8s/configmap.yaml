@@ -1,0 +1,31 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: siftlog-policy
+  namespace: observability
+  labels:
+    app.kubernetes.io/name: siftlog-proxy
+    app.kubernetes.io/instance: prod
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/component: config
+    app.kubernetes.io/part-of: siftlog
+    app.kubernetes.io/managed-by: kustomize
+data:
+  siftlog.toml: |
+    # Políticas declarativas por serviço (hot-reload via POST /admin/reload ou SIGHUP)
+    [defaults]
+    window_secs = 60
+    spike_cap = 500
+    spike_multiplier = 6.0
+    high_signal_min = "warn"
+    low_signal_mode = "aggregate"
+    drop_attributes = ["docker_labels", "kubernetes"]
+
+    [services.payments-api]
+    low_signal_mode = "passthrough"
+    spike_cap = 2000
+
+    [services.noisy-healthcheck]
+    low_signal_mode = "drop"
+    high_signal_min = "warn"
+    drop_attributes = ["captured_headers"]

@@ -1,0 +1,159 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: siftlog-proxy
+  namespace: observability
+  labels:
+    app.kubernetes.io/name: siftlog-proxy
+    app.kubernetes.io/instance: prod
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/component: proxy
+    app.kubernetes.io/part-of: siftlog
+    app.kubernetes.io/managed-by: kustomize
+spec:
+  replicas: 3
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: siftlog-proxy
+      app.kubernetes.io/instance: prod
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: siftlog-proxy
+        app.kubernetes.io/instance: prod
+        app.kubernetes.io/version: "0.1.0"
+        app.kubernetes.io/component: proxy
+        app.kubernetes.io/part-of: siftlog
+        app.kubernetes.io/managed-by: kustomize
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: siftlog-proxy
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 35
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: siftlog-proxy
+              app.kubernetes.io/instance: prod
+      containers:
+        - name: siftlog-proxy
+          image: ghcr.io/siftlog/siftlog:0.1.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - proxy
+            - --listen
+            - "0.0.0.0:8080"
+            - --config
+            - "/etc/siftlog/siftlog.toml"
+            - --upstream
+            - "https://http-intake.logs.datadoghq.com/api/v2/logs"
+            - --upstream-gzip
+            - --trace-upstream
+            - "https://otlp.observability.internal/v1/traces"
+            - --trace-wait-secs
+            - "5"
+            - --trace-slow-ms
+            - "500"
+            - --trace-sample-rate
+            - "0.05"
+            - --archive-dir
+            - "/var/lib/siftlog/archive"
+            - --archive-max-mb
+            - "384"
+            - --archive-max-segments
+            - "32"
+            - --archive-ttl-secs
+            - "86400"
+            - --archive-s3-endpoint
+            - "https://s3.us-east-1.amazonaws.com"
+            - --archive-s3-bucket
+            - "siftlog-cold-archive"
+            - --archive-s3-prefix
+            - "prod"
+            - --vendor
+            - "datadog"
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          envFrom:
+            - secretRef:
+                name: siftlog-proxy-secrets
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "64Mi"
+            limits:
+              cpu: "500m"
+              memory: "64Mi"
+          startupProbe:
+            httpGet:
+              path: /livez
+              port: http
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 15
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            timeoutSeconds: 2
+            successThreshold: 1
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sh", "-c", "sleep 5"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: policy-config
+              mountPath: /etc/siftlog
+              readOnly: true
+            - name: archive-staging
+              mountPath: /var/lib/siftlog/archive
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: policy-config
+          configMap:
+            name: siftlog-policy
+            defaultMode: 0440
+        - name: archive-staging
+          emptyDir:
+            sizeLimit: 512Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi

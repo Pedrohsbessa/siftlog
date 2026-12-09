@@ -1,0 +1,24 @@
+# Recurso opcional para clusters com Prometheus Operator (CRD monitoring.coreos.com/v1).
+# Aplique separadamente: kubectl apply -f deploy/k8s/servicemonitor.yaml
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: siftlog-proxy
+  namespace: observability
+  labels:
+    app.kubernetes.io/name: siftlog-proxy
+    app.kubernetes.io/instance: prod
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/component: monitoring
+    app.kubernetes.io/part-of: siftlog
+    app.kubernetes.io/managed-by: kustomize
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: siftlog-proxy
+      app.kubernetes.io/instance: prod
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 15s
+      scrapeTimeout: 5s

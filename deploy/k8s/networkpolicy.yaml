@@ -1,0 +1,55 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: siftlog-proxy
+  namespace: observability
+  labels:
+    app.kubernetes.io/name: siftlog-proxy
+    app.kubernetes.io/instance: prod
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/component: proxy
+    app.kubernetes.io/part-of: siftlog
+    app.kubernetes.io/managed-by: kustomize
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: siftlog-proxy
+      app.kubernetes.io/instance: prod
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Permite ingestão HTTP/OTLP somente de pods autorizados via label no cluster
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              siftlog.io/ingest-allowed: "true"
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 8080
+  egress:
+    # Resolução DNS restrita ao kube-dns/CoreDNS
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Saída exclusivamente HTTPS (443) para upstream de logs/traces, S3/R2 e webhooks
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.169.254/32
+      ports:
+        - protocol: TCP
+          port: 443

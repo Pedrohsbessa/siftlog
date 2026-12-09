@@ -85,6 +85,8 @@ pub(crate) fn build_router(state: HttpState, max_body_bytes: usize) -> Router {
     Router::new()
         .merge(protected_routes)
         .route("/healthz", get(healthz))
+        .route("/livez", get(livez))
+        .route("/readyz", get(readyz))
         .route("/metrics", get(prometheus_metrics))
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .with_state(state)
@@ -123,6 +125,29 @@ async fn healthz(State(state): State<HttpState>) -> impl IntoResponse {
         queue_available_permits: state.ingest_tx.capacity(),
     };
     (StatusCode::OK, axum::Json(body))
+}
+
+async fn livez() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        axum::Json(serde_json::json!({"status": "alive"})),
+    )
+}
+
+async fn readyz(State(state): State<HttpState>) -> impl IntoResponse {
+    let available = state.ingest_tx.capacity();
+    let ready = available > 0 && !state.ingest_tx.is_closed();
+    let status = if ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    let body = HealthBody {
+        status: if ready { "ready" } else { "overloaded" },
+        queue_capacity: state.queue_capacity,
+        queue_available_permits: available,
+    };
+    (status, axum::Json(body))
 }
 
 async fn prometheus_metrics(State(state): State<HttpState>) -> Response {
@@ -569,5 +594,66 @@ mod tests {
             Some("1")
         );
         assert_eq!(metrics.snapshot().backpressure_rejections, 1);
+    }
+
+    #[tokio::test]
+    async fn livez_stays_200_while_readyz_reports_503_when_queue_is_saturated() {
+        let (tx, _rx) = mpsc::channel(1);
+        let (trace_tx, _trace_rx) = mpsc::channel(1);
+        let (ctrl_tx, _ctrl_rx) = mpsc::channel(4);
+        let metrics = Arc::new(ProxyMetrics::default());
+
+        let app = build_router(
+            HttpState {
+                ingest_tx: tx.clone(),
+                trace_tx,
+                reloader: PolicyReloader::new(None, ctrl_tx, Arc::clone(&metrics)),
+                queue_capacity: 1,
+                max_line_bytes: 1024,
+                max_decompressed_bytes: 16 * 1024,
+                metrics,
+                pricing: Arc::new(PricingProfile::for_vendor(Vendor::Datadog)),
+                api_key: ApiKey::new("secret").map(Arc::new),
+            },
+            4096,
+        );
+
+        // Com fila livre: /livez e /readyz retornam 200 mesmo com API Key ativa
+        let ready_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/readyz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ready_ok.status(), StatusCode::OK);
+
+        // Satura a fila: /livez continua 200 (sem reiniciar pod), /readyz retorna 503 (remove do pool)
+        tx.try_send(Vec::new()).unwrap();
+        let live_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/livez")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(live_ok.status(), StatusCode::OK);
+
+        let ready_busy = app
+            .oneshot(
+                Request::builder()
+                    .uri("/readyz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ready_busy.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }

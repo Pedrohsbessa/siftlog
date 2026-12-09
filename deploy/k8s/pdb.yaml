@@ -1,0 +1,18 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: siftlog-proxy
+  namespace: observability
+  labels:
+    app.kubernetes.io/name: siftlog-proxy
+    app.kubernetes.io/instance: prod
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/component: proxy
+    app.kubernetes.io/part-of: siftlog
+    app.kubernetes.io/managed-by: kustomize
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: siftlog-proxy
+      app.kubernetes.io/instance: prod
