@@ -8,11 +8,12 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use siftlog_adapters::filter::{FilterError, FilterOptions, filter_ndjson_stream};
 use siftlog_adapters::generator::{GeneratorError, write_synthetic_logs};
 use siftlog_adapters::ndjson::{DEFAULT_MAX_LINE_BYTES, ingest_ndjson_reader};
+use siftlog_adapters::proxy::auth::ApiKey;
 use siftlog_adapters::proxy::pipeline::UpstreamFormat;
 use siftlog_adapters::proxy::{ProxyConfig, start_proxy};
 use siftlog_core::analyzer::{AnalyzerConfig, FinOpsAnalyzer};
@@ -159,6 +160,9 @@ struct ProxyArgs {
     /// URL de webhook (Slack/Discord/HTTP) para alertas do *Spike Circuit Breaker*.
     #[arg(long)]
     webhook_url: Option<String>,
+    /// Chave de API exigida em `/v1/logs` e `/api/v2/logs` (ou defina `SIFTLOG_API_KEY`).
+    #[arg(long)]
+    api_key: Option<String>,
     /// Perfil tarifário usado no cálculo da métrica `siftlog_estimated_savings_usd`.
     #[arg(long, value_enum, default_value_t = VendorArg::Datadog)]
     vendor: VendorArg,
@@ -346,6 +350,9 @@ fn run_proxy(args: &ProxyArgs) -> Result<()> {
     let alert_cooldown_ms =
         i64::try_from(args.alert_cooldown_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
 
+    let api_key = resolve_api_key(args.api_key.as_deref())?;
+    let auth_enabled = api_key.is_some();
+
     let config = ProxyConfig {
         bind_addr: args.listen,
         reducer: ReducerConfig {
@@ -371,6 +378,7 @@ fn run_proxy(args: &ProxyArgs) -> Result<()> {
             UpstreamFormatArg::JsonArray => UpstreamFormat::JsonArray,
         },
         webhook_url: args.webhook_url.clone(),
+        api_key,
         queue_capacity: args.queue_capacity,
         max_body_bytes: args.max_body_kb.saturating_mul(1024),
         flush_interval: Duration::from_secs(args.window_secs.clamp(1, 5)),
@@ -393,6 +401,14 @@ fn run_proxy(args: &ProxyArgs) -> Result<()> {
         eprintln!("  Ingestão   : http://{addr}/v1/logs  |  http://{addr}/api/v2/logs");
         eprintln!("  Métricas   : http://{addr}/metrics  |  Health: http://{addr}/healthz");
         eprintln!("  Upstream   : {upstream_label}");
+        eprintln!(
+            "  Segurança  : {}",
+            if auth_enabled {
+                "API Key ativa (Authorization: Bearer / DD-API-KEY)"
+            } else {
+                "sem autenticação (defina SIFTLOG_API_KEY ou --api-key para proteger)"
+            }
+        );
         eprintln!(
             "  Política   : janela={}s | spike_cap={}/{}s | fila={} | body_max={} KiB",
             args.window_secs,
@@ -422,6 +438,21 @@ fn run_proxy(args: &ProxyArgs) -> Result<()> {
         );
         Ok(())
     })
+}
+
+fn resolve_api_key(cli_value: Option<&str>) -> Result<Option<ApiKey>> {
+    let raw = match cli_value {
+        Some(v) => Some(v.to_owned()),
+        None => std::env::var("SIFTLOG_API_KEY").ok(),
+    };
+    let Some(secret) = raw else {
+        return Ok(None);
+    };
+    // Fail-closed: se o usuário configurou a flag/env mas passou vazio, recusa subir aberto.
+    let Some(key) = ApiKey::new(secret) else {
+        bail!("API key configurada (via --api-key ou SIFTLOG_API_KEY) não pode ser vazia");
+    };
+    Ok(Some(key))
 }
 
 async fn wait_for_shutdown_signal() {

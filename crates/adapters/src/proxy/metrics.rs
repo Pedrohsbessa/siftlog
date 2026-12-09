@@ -17,6 +17,7 @@ pub struct ProxyMetrics {
     pub malformed_lines: AtomicU64,
     pub backpressure_rejections: AtomicU64,
     pub upstream_errors: AtomicU64,
+    pub auth_failures: AtomicU64,
 }
 
 /// Snapshot imutável das métricas do proxy.
@@ -33,6 +34,7 @@ pub struct MetricsSnapshot {
     pub malformed_lines: u64,
     pub backpressure_rejections: u64,
     pub upstream_errors: u64,
+    pub auth_failures: u64,
 }
 
 impl MetricsSnapshot {
@@ -65,6 +67,7 @@ impl ProxyMetrics {
             malformed_lines: self.malformed_lines.load(Ordering::Relaxed),
             backpressure_rejections: self.backpressure_rejections.load(Ordering::Relaxed),
             upstream_errors: self.upstream_errors.load(Ordering::Relaxed),
+            auth_failures: self.auth_failures.load(Ordering::Relaxed),
         }
     }
 
@@ -140,6 +143,12 @@ impl ProxyMetrics {
             "siftlog_upstream_errors_total",
             "Total de falhas ao encaminhar micro-batches ao backend upstream.",
             s.upstream_errors,
+        );
+        write_counter(
+            &mut out,
+            "siftlog_auth_failures_total",
+            "Total de requisicoes de ingestao rejeitadas com HTTP 401.",
+            s.auth_failures,
         );
 
         let _ = writeln!(

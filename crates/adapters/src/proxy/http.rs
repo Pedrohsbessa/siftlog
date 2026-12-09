@@ -3,8 +3,9 @@ use std::sync::atomic::Ordering;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde::Serialize;
@@ -14,6 +15,7 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 
 use crate::ndjson::{map_to_log_event, parse_ndjson_with_map};
+use crate::proxy::auth::{ApiKey, extract_api_key};
 use crate::proxy::metrics::ProxyMetrics;
 use crate::proxy::pipeline::{IncomingRecord, IngestBatch};
 
@@ -24,6 +26,7 @@ pub(crate) struct HttpState {
     pub max_line_bytes: usize,
     pub metrics: Arc<ProxyMetrics>,
     pub pricing: Arc<PricingProfile>,
+    pub api_key: Option<Arc<ApiKey>>,
 }
 
 #[derive(Serialize)]
@@ -46,13 +49,46 @@ struct HealthBody {
 }
 
 pub(crate) fn build_router(state: HttpState, max_body_bytes: usize) -> Router {
-    Router::new()
+    let ingest_routes = Router::new()
         .route("/v1/logs", post(ingest_logs))
         .route("/api/v2/logs", post(ingest_logs))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_api_key,
+        ));
+
+    Router::new()
+        .merge(ingest_routes)
         .route("/healthz", get(healthz))
         .route("/metrics", get(prometheus_metrics))
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .with_state(state)
+}
+
+async fn require_api_key(State(state): State<HttpState>, req: Request, next: Next) -> Response {
+    let Some(expected) = state.api_key.as_deref() else {
+        return next.run(req).await;
+    };
+
+    let authorized = extract_api_key(req.headers()).is_some_and(|token| expected.matches(token));
+    if authorized {
+        return next.run(req).await;
+    }
+
+    state.metrics.auth_failures.fetch_add(1, Ordering::Relaxed);
+    let mut resp = (
+        StatusCode::UNAUTHORIZED,
+        axum::Json(ErrorBody {
+            error: "unauthorized",
+            message: "API key ausente ou invalida (use Authorization: Bearer ou DD-API-KEY)",
+        }),
+    )
+        .into_response();
+    resp.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        HeaderValue::from_static("Bearer realm=\"siftlog\""),
+    );
+    resp
 }
 
 async fn healthz(State(state): State<HttpState>) -> impl IntoResponse {
@@ -245,6 +281,7 @@ mod tests {
                 max_line_bytes: 1024,
                 metrics: Arc::clone(&metrics),
                 pricing: Arc::new(PricingProfile::for_vendor(Vendor::Datadog)),
+                api_key: None,
             },
             4096,
         );

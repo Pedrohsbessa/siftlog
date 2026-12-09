@@ -1,5 +1,6 @@
 //! Proxy HTTP assíncrono com Actor Pattern, *backpressure* limitado e `/metrics` Prometheus.
 
+pub mod auth;
 pub mod http;
 pub mod metrics;
 pub mod pipeline;
@@ -20,6 +21,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::ndjson::DEFAULT_MAX_LINE_BYTES;
+use crate::proxy::auth::ApiKey;
 use crate::proxy::http::{HttpState, build_router};
 use crate::proxy::metrics::{MetricsSnapshot, ProxyMetrics};
 use crate::proxy::pipeline::{
@@ -51,6 +53,8 @@ pub struct ProxyConfig {
     pub upstream_url: Option<String>,
     pub upstream_format: UpstreamFormat,
     pub webhook_url: Option<String>,
+    /// API Key opcional exigida em `/v1/logs` e `/api/v2/logs` (`Bearer` ou `DD-API-KEY`).
+    pub api_key: Option<ApiKey>,
     pub queue_capacity: usize,
     pub max_body_bytes: usize,
     pub max_line_bytes: usize,
@@ -69,6 +73,7 @@ impl Default for ProxyConfig {
             upstream_url: None,
             upstream_format: UpstreamFormat::Ndjson,
             webhook_url: None,
+            api_key: None,
             queue_capacity: 256,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             max_line_bytes: DEFAULT_MAX_LINE_BYTES,
@@ -218,6 +223,7 @@ fn spawn_pipeline(
             max_line_bytes: config.max_line_bytes,
             metrics: Arc::clone(&metrics),
             pricing: Arc::new(config.pricing),
+            api_key: config.api_key.map(Arc::new),
         },
         config.max_body_bytes,
     );

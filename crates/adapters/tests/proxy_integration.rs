@@ -6,6 +6,7 @@ use axum::body::Body;
 use axum::http::{Request, Response, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
+use siftlog_adapters::proxy::auth::ApiKey;
 use siftlog_adapters::proxy::pipeline::UpstreamFormat;
 use siftlog_adapters::proxy::{InMemoryProxy, ProxyConfig, build_in_memory_proxy};
 use siftlog_core::pricing::{PricingProfile, Vendor};
@@ -191,4 +192,78 @@ async fn contains_error_flood_and_emits_single_spike_alert_in_json_array_mode() 
     assert_eq!(alerts.len(), 1);
     assert_eq!(alerts[0].service, "payments-api");
     assert_eq!(alerts[0].count_in_bucket, 6);
+}
+
+#[tokio::test]
+async fn enforces_api_key_on_ingest_routes_while_keeping_healthz_open() {
+    let proxy = build_in_memory_proxy(ProxyConfig {
+        api_key: ApiKey::new("sift_prod_key_42"),
+        ..Default::default()
+    })
+    .unwrap();
+
+    // /healthz continua aberto para probes do Kubernetes
+    assert_eq!(
+        send(&proxy, "GET", "/healthz", Body::empty())
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    let payload = r#"{"service":"api","level":"ERROR","message":"boom"}"#;
+
+    // Sem header -> 401 Unauthorized
+    let unauth = send(&proxy, "POST", "/v1/logs", Body::from(payload)).await;
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    assert!(unauth.headers().contains_key("www-authenticate"));
+
+    // Chave incorreta -> 401 Unauthorized
+    let wrong_req = Request::builder()
+        .method("POST")
+        .uri("/v1/logs")
+        .header("authorization", "Bearer wrong_key")
+        .body(Body::from(payload))
+        .unwrap();
+    let wrong_resp = proxy.router().unwrap().oneshot(wrong_req).await.unwrap();
+    assert_eq!(wrong_resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(proxy.metrics().snapshot().auth_failures, 2);
+
+    // Authorization: Bearer correto -> 202 Accepted
+    let bearer_req = Request::builder()
+        .method("POST")
+        .uri("/v1/logs")
+        .header("authorization", "Bearer sift_prod_key_42")
+        .body(Body::from(payload))
+        .unwrap();
+    assert_eq!(
+        proxy
+            .router()
+            .unwrap()
+            .oneshot(bearer_req)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::ACCEPTED
+    );
+
+    // DD-API-KEY correto em /api/v2/logs -> 202 Accepted
+    let dd_req = Request::builder()
+        .method("POST")
+        .uri("/api/v2/logs")
+        .header("dd-api-key", "sift_prod_key_42")
+        .body(Body::from(payload))
+        .unwrap();
+    assert_eq!(
+        proxy
+            .router()
+            .unwrap()
+            .oneshot(dd_req)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::ACCEPTED
+    );
+
+    let (batches, _) = proxy.shutdown().await;
+    assert_eq!(decode_batches(&batches).len(), 2);
 }
