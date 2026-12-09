@@ -22,21 +22,23 @@ type ChaosConfig struct {
 }
 
 type Store struct {
-	mu              sync.Mutex
-	intake          []map[string]any
-	webhooks        []map[string]any
-	rehydrated      []map[string]any
-	intakeReqs      int
-	failedReqs      int
-	gzippedReqs     int
-	upstreamAuthOk  int
-	chaos           ChaosConfig
+	mu             sync.Mutex
+	intake         []map[string]any
+	traces         []map[string]any
+	webhooks       []map[string]any
+	rehydrated     []map[string]any
+	intakeReqs     int
+	failedReqs     int
+	gzippedReqs    int
+	upstreamAuthOk int
+	chaos          ChaosConfig
 }
 
 func (s *Store) reset() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.intake = nil
+	s.traces = nil
 	s.webhooks = nil
 	s.rehydrated = nil
 	s.intakeReqs = 0
@@ -209,6 +211,34 @@ func main() {
 		_, _ = fmt.Fprintf(w, `{"rehydrated":%d}`, len(records))
 	})
 
+	mux.HandleFunc("/traces", func(w http.ResponseWriter, r *http.Request) {
+		rawBody, err := io.ReadAll(io.LimitReader(r.Body, 16*1024*1024))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		body := rawBody
+		if strings.EqualFold(strings.TrimSpace(r.Header.Get("Content-Encoding")), "gzip") {
+			gz, err := gzip.NewReader(bytes.NewReader(rawBody))
+			if err != nil {
+				http.Error(w, "invalid gzip", http.StatusBadRequest)
+				return
+			}
+			body, err = io.ReadAll(io.LimitReader(gz, 32*1024*1024))
+			_ = gz.Close()
+			if err != nil {
+				http.Error(w, "gzip read error", http.StatusBadRequest)
+				return
+			}
+		}
+		spans := parseRecords(body)
+		store.mu.Lock()
+		store.traces = append(store.traces, spans...)
+		store.mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = fmt.Fprintf(w, `{"spans":%d}`, len(spans))
+	})
+
 	mux.HandleFunc("/stats", func(w http.ResponseWriter, _ *http.Request) {
 		store.mu.Lock()
 		defer store.mu.Unlock()
@@ -245,6 +275,21 @@ func main() {
 			}
 		}
 
+		traceErrorSpans := 0
+		traceSlowSpans := 0
+		uniqueTraces := map[string]struct{}{}
+		for _, sp := range store.traces {
+			if tid, ok := sp["trace_id"].(string); ok && tid != "" {
+				uniqueTraces[tid] = struct{}{}
+			}
+			if isErr, ok := sp["is_error"].(bool); ok && isErr {
+				traceErrorSpans++
+			}
+			if dur, ok := sp["duration_ms"].(float64); ok && dur >= 500 {
+				traceSlowSpans++
+			}
+		}
+
 		resp := map[string]any{
 			"intake_requests":     store.intakeReqs,
 			"failed_requests":     store.failedReqs,
@@ -259,6 +304,10 @@ func main() {
 			"bloated_leaks":       bloatedLeaks,
 			"webhook_alerts":      len(store.webhooks),
 			"rehydrated_records":  len(store.rehydrated),
+			"trace_spans":         len(store.traces),
+			"trace_error_spans":   traceErrorSpans,
+			"trace_slow_spans":    traceSlowSpans,
+			"unique_trace_ids":    len(uniqueTraces),
 			"last_webhooks":       tail(store.webhooks, 5),
 			"sample_summaries":    sampleSummaries(store.intake, 5),
 		}

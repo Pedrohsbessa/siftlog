@@ -11,3 +11,4 @@ pub mod pricing;
 pub mod reducer;
 pub mod spike;
 pub mod tokenizer;
+pub mod trace;

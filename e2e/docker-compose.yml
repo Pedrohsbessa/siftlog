@@ -62,6 +62,14 @@ services:
       - "0.0.0.0:8080"
       - --upstream
       - "http://mock-sink:9000/intake"
+      - --trace-upstream
+      - "http://mock-sink:9000/traces"
+      - --trace-wait-secs
+      - "1"
+      - --trace-slow-ms
+      - "500"
+      - --trace-sample-rate
+      - "0.0"
       - --upstream-gzip
       - --webhook-url
       - "http://mock-sink:9000/webhook"

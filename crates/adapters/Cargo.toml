@@ -9,6 +9,7 @@ rust-version.workspace = true
 axum.workspace = true
 bytes.workspace = true
 flate2.workspace = true
+prost.workspace = true
 reqwest.workspace = true
 ring.workspace = true
 serde.workspace = true

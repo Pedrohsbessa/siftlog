@@ -17,13 +17,19 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 
 use crate::ndjson::map_to_log_event_light;
+use crate::otlp::{
+    decode_otlp_logs_json, decode_otlp_logs_protobuf, decode_otlp_traces_json,
+    decode_otlp_traces_protobuf,
+};
 use crate::proxy::auth::{ApiKey, extract_api_key};
 use crate::proxy::metrics::ProxyMetrics;
 use crate::proxy::pipeline::{IncomingRecord, IngestBatch, PolicyReloader};
+use crate::proxy::traces::SpanBatch;
 
 #[derive(Clone)]
 pub(crate) struct HttpState {
     pub ingest_tx: mpsc::Sender<IngestBatch>,
+    pub trace_tx: mpsc::Sender<SpanBatch>,
     pub reloader: PolicyReloader,
     pub queue_capacity: usize,
     pub max_line_bytes: usize,
@@ -69,6 +75,7 @@ pub(crate) fn build_router(state: HttpState, max_body_bytes: usize) -> Router {
     let protected_routes = Router::new()
         .route("/v1/logs", post(ingest_logs))
         .route("/api/v2/logs", post(ingest_logs))
+        .route("/v1/traces", post(ingest_traces))
         .route("/admin/reload", post(reload_policy))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -151,38 +158,14 @@ async fn reload_policy(State(state): State<HttpState>) -> Response {
 }
 
 async fn ingest_logs(State(state): State<HttpState>, headers: HeaderMap, body: Bytes) -> Response {
-    let raw_bytes = match decode_content_encoding(&headers, &body, state.max_decompressed_bytes) {
+    let raw_bytes = match decode_request_body(&headers, &body, &state) {
         Ok(decoded) => decoded,
-        Err(DecodeBodyError::DecompressedTooLarge) => {
-            state
-                .metrics
-                .malformed_lines
-                .fetch_add(1, Ordering::Relaxed);
-            return json_error(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "decompressed_payload_too_large",
-                "payload descomprimido excedeu o limite anti-Zip-Bomb",
-            );
-        }
-        Err(DecodeBodyError::InvalidGzip) => {
-            state
-                .metrics
-                .malformed_lines
-                .fetch_add(1, Ordering::Relaxed);
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_gzip",
-                "falha ao descomprimir corpo Content-Encoding: gzip",
-            );
-        }
-        Err(DecodeBodyError::UnsupportedEncoding) => {
-            return json_error(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "unsupported_content_encoding",
-                "Content-Encoding suportado: identity ou gzip",
-            );
-        }
+        Err(resp) => return resp,
     };
+
+    if is_protobuf_content(&headers) {
+        return ingest_otlp_logs_protobuf(&state, &raw_bytes);
+    }
 
     let Ok(text) = std::str::from_utf8(&raw_bytes) else {
         state
@@ -195,6 +178,11 @@ async fn ingest_logs(State(state): State<HttpState>, headers: HeaderMap, body: B
             "payload deve ser UTF-8 valido",
         );
     };
+
+    // Auto-detecção OTLP/HTTP JSON (`{"resourceLogs": [...]}`)
+    if let Some(otlp_batch) = try_parse_otlp_logs_json(text) {
+        return enqueue_otlp_logs(&state, otlp_batch, false);
+    }
 
     let (batch, malformed) = parse_payload(text, state.max_line_bytes);
     if malformed > 0 {
@@ -233,25 +221,196 @@ async fn ingest_logs(State(state): State<HttpState>, headers: HeaderMap, body: B
             }),
         )
             .into_response(),
-        Err(TrySendError::Full(_)) => {
-            state
-                .metrics
-                .backpressure_rejections
-                .fetch_add(1, Ordering::Relaxed);
-            let mut resp = json_error(
-                StatusCode::TOO_MANY_REQUESTS,
-                "queue_full",
-                "backpressure ativo; tente novamente em instantes",
-            );
-            resp.headers_mut()
-                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
-            resp
-        }
+        Err(TrySendError::Full(_)) => backpressure_response(&state),
         Err(TrySendError::Closed(_)) => json_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "shutting_down",
             "proxy em processo de desligamento",
         ),
+    }
+}
+
+async fn ingest_traces(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let raw_bytes = match decode_request_body(&headers, &body, &state) {
+        Ok(decoded) => decoded,
+        Err(resp) => return resp,
+    };
+
+    let protobuf = is_protobuf_content(&headers);
+    let spans = if protobuf {
+        decode_otlp_traces_protobuf(&raw_bytes)
+    } else {
+        decode_otlp_traces_json(&raw_bytes)
+    };
+
+    let Ok(spans) = spans else {
+        state
+            .metrics
+            .malformed_lines
+            .fetch_add(1, Ordering::Relaxed);
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_otlp_traces",
+            "falha ao decodificar ExportTraceServiceRequest (Protobuf ou OTLP JSON)",
+        );
+    };
+
+    if spans.is_empty() {
+        return otlp_ok_response(protobuf);
+    }
+
+    match state.trace_tx.try_send(spans) {
+        Ok(()) => otlp_ok_response(protobuf),
+        Err(TrySendError::Full(_)) => backpressure_response(&state),
+        Err(TrySendError::Closed(_)) => json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "shutting_down",
+            "proxy em processo de desligamento",
+        ),
+    }
+}
+
+fn ingest_otlp_logs_protobuf(state: &HttpState, raw_bytes: &[u8]) -> Response {
+    let Ok(decoded) = decode_otlp_logs_protobuf(raw_bytes) else {
+        state
+            .metrics
+            .malformed_lines
+            .fetch_add(1, Ordering::Relaxed);
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_otlp_protobuf",
+            "falha ao decodificar ExportLogsServiceRequest em Protobuf",
+        );
+    };
+    let batch: IngestBatch = decoded
+        .into_iter()
+        .map(|(raw_json, event)| IncomingRecord { raw_json, event })
+        .collect();
+    enqueue_otlp_logs(state, batch, true)
+}
+
+fn try_parse_otlp_logs_json(text: &str) -> Option<IngestBatch> {
+    let trimmed = text.trim();
+    if !trimmed.starts_with('{') || !trimmed.contains("\"resourceLogs\"") {
+        return None;
+    }
+    let Value::Object(map) = serde_json::from_str::<Value>(trimmed).ok()? else {
+        return None;
+    };
+    if !map.contains_key("resourceLogs") {
+        return None;
+    }
+    let batch = decode_otlp_logs_json(&map)
+        .into_iter()
+        .map(|(raw_json, event)| IncomingRecord { raw_json, event })
+        .collect();
+    Some(batch)
+}
+
+fn enqueue_otlp_logs(state: &HttpState, batch: IngestBatch, protobuf: bool) -> Response {
+    let count = batch.len() as u64;
+    if count == 0 {
+        return otlp_ok_response(protobuf);
+    }
+    match state.ingest_tx.try_send(batch) {
+        Ok(()) => {
+            state
+                .metrics
+                .otlp_logs_events
+                .fetch_add(count, Ordering::Relaxed);
+            otlp_ok_response(protobuf)
+        }
+        Err(TrySendError::Full(_)) => backpressure_response(state),
+        Err(TrySendError::Closed(_)) => json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "shutting_down",
+            "proxy em processo de desligamento",
+        ),
+    }
+}
+
+fn decode_request_body<'a>(
+    headers: &HeaderMap,
+    body: &'a Bytes,
+    state: &HttpState,
+) -> Result<std::borrow::Cow<'a, [u8]>, Response> {
+    match decode_content_encoding(headers, body, state.max_decompressed_bytes) {
+        Ok(decoded) => Ok(decoded),
+        Err(DecodeBodyError::DecompressedTooLarge) => {
+            state
+                .metrics
+                .malformed_lines
+                .fetch_add(1, Ordering::Relaxed);
+            Err(json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "decompressed_payload_too_large",
+                "payload descomprimido excedeu o limite anti-Zip-Bomb",
+            ))
+        }
+        Err(DecodeBodyError::InvalidGzip) => {
+            state
+                .metrics
+                .malformed_lines
+                .fetch_add(1, Ordering::Relaxed);
+            Err(json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_gzip",
+                "falha ao descomprimir corpo Content-Encoding: gzip",
+            ))
+        }
+        Err(DecodeBodyError::UnsupportedEncoding) => Err(json_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_content_encoding",
+            "Content-Encoding suportado: identity ou gzip",
+        )),
+    }
+}
+
+fn backpressure_response(state: &HttpState) -> Response {
+    state
+        .metrics
+        .backpressure_rejections
+        .fetch_add(1, Ordering::Relaxed);
+    let mut resp = json_error(
+        StatusCode::TOO_MANY_REQUESTS,
+        "queue_full",
+        "backpressure ativo; tente novamente em instantes",
+    );
+    resp.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    resp
+}
+
+fn is_protobuf_content(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            let media = ct.split(';').next().unwrap_or("").trim();
+            media.eq_ignore_ascii_case("application/x-protobuf")
+                || media.eq_ignore_ascii_case("application/protobuf")
+        })
+}
+
+fn otlp_ok_response(protobuf: bool) -> Response {
+    if protobuf {
+        let mut resp = (StatusCode::OK, Vec::<u8>::new()).into_response();
+        resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/x-protobuf"),
+        );
+        resp
+    } else {
+        let mut resp = (StatusCode::OK, "{}").into_response();
+        resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        resp
     }
 }
 
@@ -372,6 +531,7 @@ mod tests {
     #[tokio::test]
     async fn returns_429_with_retry_after_when_queue_is_full() {
         let (tx, _rx) = mpsc::channel(1);
+        let (trace_tx, _trace_rx) = mpsc::channel(1);
         let (ctrl_tx, _ctrl_rx) = mpsc::channel(4);
         // Preenche a fila de capacidade 1 antes da requisição HTTP
         tx.try_send(Vec::new()).unwrap();
@@ -380,6 +540,7 @@ mod tests {
         let app = build_router(
             HttpState {
                 ingest_tx: tx,
+                trace_tx,
                 reloader: PolicyReloader::new(None, ctrl_tx, Arc::clone(&metrics)),
                 queue_capacity: 1,
                 max_line_bytes: 1024,

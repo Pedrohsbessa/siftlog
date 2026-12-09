@@ -9,6 +9,7 @@ import hmac
 import json
 import os
 import re
+import struct
 import subprocess
 import sys
 import time
@@ -1046,15 +1047,259 @@ def s24():
     return "401/400/200(gen=2) + SIGHUP(gen=3) aplicados ao vivo com 0 restarts"
 
 
+# ==============================================================================
+# BLOCO 10 — OTLP NATIVO (PROTOBUF + JSON) & TAIL-BASED SAMPLING DE TRACES (GAP 4)
+# ==============================================================================
+
+
+def pb_varint(val):
+    out = bytearray()
+    while True:
+        b = val & 0x7F
+        val >>= 7
+        if val:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def pb_tag(field_num, wire_type):
+    return pb_varint((field_num << 3) | wire_type)
+
+
+def pb_bytes(field_num, raw):
+    if isinstance(raw, str):
+        raw = raw.encode("utf-8")
+    return pb_tag(field_num, 2) + pb_varint(len(raw)) + raw
+
+
+def pb_fixed64(field_num, val):
+    return pb_tag(field_num, 1) + struct.pack("<Q", val)
+
+
+def pb_int32(field_num, val):
+    return pb_tag(field_num, 0) + pb_varint(val)
+
+
+def pb_kv_str(key, value):
+    any_val = pb_bytes(1, value)  # AnyValue.string_value = tag 1
+    return pb_bytes(1, key) + pb_bytes(2, any_val)
+
+
+def build_otlp_logs_protobuf(service, messages):
+    now_ns = int(time.time() * 1_000_000_000)
+    scope_logs = bytearray()
+    for idx, msg in enumerate(messages):
+        rec = (
+            pb_fixed64(1, now_ns + idx * 1_000_000)
+            + pb_int32(2, 9)  # INFO
+            + pb_bytes(5, pb_bytes(1, msg))  # body.string_value
+        )
+        scope_logs += pb_bytes(2, rec)  # ScopeLogs.log_records = tag 2
+    resource = pb_bytes(1, pb_kv_str("service.name", service))
+    res_logs = pb_bytes(1, resource) + pb_bytes(2, bytes(scope_logs))
+    return pb_bytes(1, res_logs)
+
+
+def build_otlp_traces_protobuf(service, spans):
+    scope_spans = bytearray()
+    for sp in spans:
+        msg = (
+            pb_bytes(1, sp["trace_id"])
+            + pb_bytes(2, sp["span_id"])
+            + (pb_bytes(4, sp["parent_span_id"]) if sp.get("parent_span_id") else b"")
+            + pb_bytes(5, sp["name"])
+            + pb_int32(6, 2)
+            + pb_fixed64(7, sp["start_ns"])
+            + pb_fixed64(8, sp["end_ns"])
+            + pb_bytes(15, pb_bytes(2, sp.get("status_msg", "")) + pb_int32(3, sp["status_code"]))
+        )
+        scope_spans += pb_bytes(2, msg)
+    resource = pb_bytes(1, pb_kv_str("service.name", service))
+    res_spans = pb_bytes(1, resource) + pb_bytes(2, bytes(scope_spans))
+    return pb_bytes(1, res_spans)
+
+
+@scenario(25, "OTLP Logs Nativo (/v1/logs): Protobuf binário + Gzip + OTLP JSON -> redução + archive")
+def s25():
+    sink_reset()
+    auth = {"Authorization": f"Bearer {API_KEY}"}
+
+    # 1. 20 logs INFO repetitivos em OTLP Protobuf binário comprimido com Gzip
+    proto_wire = build_otlp_logs_protobuf(
+        "otel-proto-svc",
+        [f"OTLP checkout ping latency={i}ms" for i in range(20)],
+    )
+    gz_wire = gzip.compress(proto_wire)
+    st_pb, hdrs_pb, _ = req(
+        f"{PROXY_URL}/v1/logs",
+        method="POST",
+        data=gz_wire,
+        headers={**auth, "Content-Type": "application/x-protobuf", "Content-Encoding": "gzip"},
+    )
+    assert st_pb == 200, f"OTLP Protobuf logs expected 200, got {st_pb}"
+    ct_pb = {k.lower(): v for k, v in hdrs_pb.items()}.get("content-type", "")
+    assert "application/x-protobuf" in ct_pb, f"unexpected protobuf response content-type: {ct_pb}"
+
+    # 2. 1 log ERROR em OTLP/HTTP JSON (`resourceLogs`)
+    otlp_json = {
+        "resourceLogs": [
+            {
+                "resource": {
+                    "attributes": [{"key": "service.name", "value": {"stringValue": "otel-json-svc"}}]
+                },
+                "scopeLogs": [
+                    {
+                        "logRecords": [
+                            {
+                                "timeUnixNano": str(int(time.time() * 1_000_000_000)),
+                                "severityNumber": 17,
+                                "body": {"stringValue": "OTLP JSON payment failure code=502"},
+                            }
+                        ]
+                    }
+                ],
+            }
+        ]
+    }
+    st_js, _, _ = req(
+        f"{PROXY_URL}/v1/logs",
+        method="POST",
+        data=json.dumps(otlp_json),
+        headers={**auth, "Content-Type": "application/json"},
+    )
+    assert st_js == 200, f"OTLP JSON logs expected 200, got {st_js}"
+
+    # Espera janela de 2s expirar e consolidar o resumo dos 19 INFO repetitivos
+    time.sleep(3.0)
+    stats = get_json(f"{SINK_URL}/stats")
+    m = get_metrics(PROXY_URL)
+    assert int(m["siftlog_otlp_logs_events_total"]) == 21, f"expected 21 OTLP log events, got {m}"
+    # 1 novidade INFO + 1 resumo (count=19) + 1 ERROR OTLP JSON = 3 registros no upstream!
+    assert stats["intake_records"] == 3, f"expected 3 records after OTLP reduction, got {stats}"
+    assert stats["error_records"] == 1
+    return "20 OTLP Protobuf+Gzip + 1 OTLP JSON -> 3 registros (-85.7%) | HTTP 200 OTLP"
+
+
+@scenario(26, "OTLP Traces (/v1/traces Protobuf + JSON) + Tail-Based Sampling inteligente")
+def s26():
+    sink_reset()
+    auth = {"Authorization": f"Bearer {API_KEY}"}
+    start_ns = int(time.time() * 1_000_000_000)
+
+    # 1. 100 traces saudáveis e rápidos (20ms) em OTLP JSON -> 1 novidade + 99 descartados!
+    healthy_spans = [
+        {
+            "traceId": f"{(1000 + i):032x}",
+            "spanId": f"{(1000 + i):016x}",
+            "name": "GET /catalog",
+            "startTimeUnixNano": str(start_ns),
+            "endTimeUnixNano": str(start_ns + 20_000_000),
+            "status": {"code": 1},
+        }
+        for i in range(100)
+    ]
+    st_h, _, _ = req(
+        f"{PROXY_URL}/v1/traces",
+        method="POST",
+        data=json.dumps(
+            {
+                "resourceSpans": [
+                    {
+                        "resource": {
+                            "attributes": [
+                                {"key": "service.name", "value": {"stringValue": "otel-catalog"}}
+                            ]
+                        },
+                        "scopeSpans": [{"spans": healthy_spans}],
+                    }
+                ]
+            }
+        ),
+        headers={**auth, "Content-Type": "application/json"},
+    )
+    assert st_h == 200, f"healthy OTLP JSON traces expected 200, got {st_h}"
+
+    # 2. 10 traces multi-span com erro no filho (20 spans) + 5 traces lentos 850ms (5 spans) em OTLP Protobuf!
+    proto_spans = []
+    for i in range(10):
+        tid = bytes.fromhex(f"{(2000 + i):032x}")
+        root_sid = bytes.fromhex(f"{(3000 + i):016x}")
+        child_sid = bytes.fromhex(f"{(4000 + i):016x}")
+        proto_spans.append(
+            {
+                "trace_id": tid,
+                "span_id": root_sid,
+                "name": "GET /catalog",
+                "start_ns": start_ns,
+                "end_ns": start_ns + 40_000_000,
+                "status_code": 1,
+            }
+        )
+        proto_spans.append(
+            {
+                "trace_id": tid,
+                "span_id": child_sid,
+                "parent_span_id": root_sid,
+                "name": "db.query",
+                "start_ns": start_ns + 5_000_000,
+                "end_ns": start_ns + 35_000_000,
+                "status_code": 2,
+                "status_msg": "timeout",
+            }
+        )
+    for i in range(5):
+        tid = bytes.fromhex(f"{(5000 + i):032x}")
+        sid = bytes.fromhex(f"{(6000 + i):016x}")
+        proto_spans.append(
+            {
+                "trace_id": tid,
+                "span_id": sid,
+                "name": "GET /catalog",
+                "start_ns": start_ns,
+                "end_ns": start_ns + 850_000_000,
+                "status_code": 1,
+            }
+        )
+
+    proto_wire = build_otlp_traces_protobuf("otel-catalog", proto_spans)
+    st_p, _, _ = req(
+        f"{PROXY_URL}/v1/traces",
+        method="POST",
+        data=gzip.compress(proto_wire),
+        headers={**auth, "Content-Type": "application/x-protobuf", "Content-Encoding": "gzip"},
+    )
+    assert st_p == 200, f"OTLP Protobuf traces expected 200, got {st_p}"
+
+    # Aguarda janela de decisão (1s) + flush do forwarder (500ms)
+    time.sleep(2.2)
+    m = get_metrics(PROXY_URL)
+    stats = get_json(f"{SINK_URL}/stats")
+
+    assert int(m["siftlog_trace_spans_in_total"]) == 125, f"expected 125 spans in, got {m}"
+    assert int(m["siftlog_traces_kept_total"]) == 16, f"expected 16 kept traces (1 novel + 10 err + 5 slow), got {m}"
+    assert int(m["siftlog_traces_dropped_total"]) == 99, f"expected 99 healthy traces dropped, got {m}"
+    assert stats["trace_spans"] == 26, f"expected 26 spans delivered (1 + 20 + 5), got {stats}"
+    assert stats["unique_trace_ids"] == 16, f"expected 16 unique trace_ids at sink, got {stats}"
+    assert stats["trace_error_spans"] == 10, f"expected 10 error spans at sink, got {stats}"
+    assert stats["trace_slow_spans"] == 5, f"expected 5 slow spans at sink, got {stats}"
+    return (
+        f"115 traces (125 spans) -> {stats['unique_trace_ids']} retidos "
+        f"(10/10 erros c/ spans completos + 5/5 lentos + 1 novidade), 99/100 saudáveis podados"
+    )
+
+
 def main():
     print("==========================================================================")
-    print("  siftlog — Suíte Ostensiva E2E, Stress, Segurança, Caos & S3 (24 Cenários)")
+    print("  siftlog — Suíte Ostensiva E2E, Stress, Segurança, Caos & OTLP (26 Cenários)")
     print("==========================================================================")
     ensure_minio_bucket()
     scenarios = [
         s01, s02, s03, s04, s05, s06,
         s19, s20,
         s23, s24,
+        s25, s26,
         s07, s08, s09,
         s10, s11,
         s12, s13, s14,

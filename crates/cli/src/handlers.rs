@@ -22,6 +22,7 @@ use siftlog_core::ports::VecNotifier;
 use siftlog_core::pricing::{PricingProfile, Vendor};
 use siftlog_core::reducer::ReducerConfig;
 use siftlog_core::spike::SpikeConfig;
+use siftlog_core::trace::TraceSamplerConfig;
 
 use crate::{
     AnalyzeArgs, ArchiveRetentionArgs, FilterArgs, GenArgs, OutputFormat, ProxyArgs, ReplayArgs,
@@ -180,7 +181,7 @@ pub(crate) fn run_proxy(args: &ProxyArgs) -> Result<()> {
         eprintln!("==========================================================================");
         eprintln!("  siftlog proxy — Sidecar FinOps HTTP Assíncrono");
         eprintln!("==========================================================================");
-        eprintln!("  Ingestão   : http://{addr}/v1/logs  |  http://{addr}/api/v2/logs");
+        eprintln!("  Ingestão   : http://{addr}/v1/logs  |  http://{addr}/api/v2/logs  |  http://{addr}/v1/traces");
         eprintln!("  Métricas   : http://{addr}/metrics  |  Health: http://{addr}/healthz");
         eprintln!(
             "  Upstream   : {upstream_label} (gzip={}, auth={})",
@@ -190,6 +191,13 @@ pub(crate) fn run_proxy(args: &ProxyArgs) -> Result<()> {
             } else {
                 "off"
             }
+        );
+        eprintln!(
+            "  Traces     : {} (wait={}s, slow>={}ms, sample={:.0}%)",
+            args.trace.upstream.as_deref().unwrap_or("<local-discard>"),
+            args.trace.wait_secs,
+            args.trace.slow_ms,
+            args.trace.sample_rate * 100.0,
         );
         eprintln!("  Archive    : {archive_label}");
         eprintln!("  Config     : {config_label}");
@@ -218,7 +226,7 @@ pub(crate) fn run_proxy(args: &ProxyArgs) -> Result<()> {
         let final_snap = proxy.shutdown().await?;
         let savings = final_snap.estimated_savings_usd(&pricing);
         eprintln!(
-            "[siftlog] encerrado: {} eventos ({}) -> {} registros ({}) | -{:.1}% bytes | economia estimada: ${:.4} | archived={} (evicted={}, s3_ok={}, s3_err={}) | reloads={} | 429={} | spikes={}",
+            "[siftlog] encerrado: {} eventos ({}) -> {} registros ({}) | -{:.1}% bytes | economia estimada: ${:.4} | archived={} (evicted={}, s3_ok={}, s3_err={}) | traces(kept={}, drop={}) | reloads={} | 429={} | spikes={}",
             final_snap.input_events,
             report::format_bytes(final_snap.input_bytes),
             final_snap.output_records,
@@ -229,6 +237,8 @@ pub(crate) fn run_proxy(args: &ProxyArgs) -> Result<()> {
             final_snap.archive_evicted_segments,
             final_snap.archive_s3_uploads,
             final_snap.archive_s3_errors,
+            final_snap.traces_kept,
+            final_snap.traces_dropped,
             final_snap.policy_reloads,
             final_snap.backpressure_rejections,
             final_snap.spike_alerts,
@@ -272,6 +282,15 @@ fn build_proxy_config(args: &ProxyArgs, pricing: &PricingProfile) -> Result<Prox
         pricing: pricing.clone(),
         drop_attributes: args.drop_attrs.clone(),
         upstream_url: args.upstream.clone(),
+        trace_upstream_url: args.trace.upstream.clone(),
+        trace_sampler: TraceSamplerConfig {
+            decision_wait_ms: i64::try_from(args.trace.wait_secs.saturating_mul(1_000))
+                .unwrap_or(i64::MAX),
+            slow_threshold_ms: args.trace.slow_ms,
+            healthy_sample_rate: args.trace.sample_rate,
+            max_buffered_traces: args.trace.max_buffered,
+            ..TraceSamplerConfig::default()
+        },
         upstream_format: map_upstream_format(args.upstream_format),
         upstream_auth,
         upstream_gzip: args.upstream_gzip,

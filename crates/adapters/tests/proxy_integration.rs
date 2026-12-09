@@ -5,11 +5,16 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Request, Response, StatusCode};
 use http_body_util::BodyExt;
+use prost::Message as _;
 use serde_json::{Value, json};
 use siftlog_adapters::archive::{
     ArchiveConfig, ReplayQuery, RetentionPolicy, S3ArchiveConfig, load_manifest, replay_archive,
 };
 use siftlog_adapters::ndjson::DEFAULT_MAX_LINE_BYTES;
+use siftlog_adapters::otlp::proto::{
+    AnyValue, AnyValueKind, ExportLogsServiceRequest, ExportTraceServiceRequest, KeyValue,
+    LogRecord, Resource, ResourceLogs, ResourceSpans, ScopeLogs, ScopeSpans, Span, Status,
+};
 use siftlog_adapters::policy_config::load_policy_file;
 use siftlog_adapters::proxy::auth::ApiKey;
 use siftlog_adapters::proxy::pipeline::UpstreamFormat;
@@ -17,6 +22,7 @@ use siftlog_adapters::proxy::{InMemoryProxy, ProxyConfig, ProxyError, build_in_m
 use siftlog_core::pricing::{PricingProfile, Vendor};
 use siftlog_core::reducer::ReducerConfig;
 use siftlog_core::spike::SpikeConfig;
+use siftlog_core::trace::TraceSamplerConfig;
 use tower::ServiceExt;
 
 async fn send(proxy: &InMemoryProxy, method: &str, uri: &str, body: Body) -> Response<Body> {
@@ -656,4 +662,202 @@ async fn hot_reloads_per_service_policies_via_http_enforcing_auth_and_rejecting_
     let items = decode_batches(&batches);
     assert_eq!(items.len(), 5);
     assert!(items.iter().all(|v| v.get("secret_blob").is_none()));
+}
+
+fn build_sample_otlp_protobuf_payloads(start_ns: u64) -> (Vec<u8>, Vec<u8>) {
+    let kv = |k: &str, v: &str| KeyValue {
+        key: k.to_owned(),
+        value: Some(AnyValue {
+            value: Some(AnyValueKind::StringValue(v.to_owned())),
+        }),
+    };
+
+    let log_records: Vec<LogRecord> = (0..10)
+        .map(|i| LogRecord {
+            time_unix_nano: 1_765_230_000_000_000_000 + i * 1_000_000,
+            severity_number: 9,
+            severity_text: String::new(),
+            body: Some(AnyValue {
+                value: Some(AnyValueKind::StringValue(format!(
+                    "OTLP GET /items latency={i}ms"
+                ))),
+            }),
+            attributes: vec![kv("http.method", "GET")],
+            trace_id: Vec::new(),
+            span_id: Vec::new(),
+            observed_time_unix_nano: 0,
+        })
+        .collect();
+    let proto_logs = ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            resource: Some(Resource {
+                attributes: vec![kv("service.name", "otel-api")],
+            }),
+            scope_logs: vec![ScopeLogs { log_records }],
+        }],
+    }
+    .encode_to_vec();
+
+    let proto_traces = ExportTraceServiceRequest {
+        resource_spans: vec![ResourceSpans {
+            resource: Some(Resource {
+                attributes: vec![kv("service.name", "otel-checkout")],
+            }),
+            scope_spans: vec![ScopeSpans {
+                spans: vec![
+                    Span {
+                        trace_id: vec![0xaa; 16],
+                        span_id: vec![0x01; 8],
+                        parent_span_id: Vec::new(),
+                        name: "POST /pay".to_owned(),
+                        kind: 2,
+                        start_time_unix_nano: start_ns,
+                        end_time_unix_nano: start_ns + 40_000_000,
+                        attributes: Vec::new(),
+                        status: Some(Status {
+                            message: String::new(),
+                            code: 1,
+                        }),
+                    },
+                    Span {
+                        trace_id: vec![0xaa; 16],
+                        span_id: vec![0x02; 8],
+                        parent_span_id: vec![0x01; 8],
+                        name: "db.charge".to_owned(),
+                        kind: 3,
+                        start_time_unix_nano: start_ns + 10_000_000,
+                        end_time_unix_nano: start_ns + 35_000_000,
+                        attributes: Vec::new(),
+                        status: Some(Status {
+                            message: "deadlock".to_owned(),
+                            code: 2,
+                        }),
+                    },
+                    Span {
+                        trace_id: vec![0xbb; 16],
+                        span_id: vec![0x03; 8],
+                        parent_span_id: Vec::new(),
+                        name: "POST /pay".to_owned(),
+                        kind: 2,
+                        start_time_unix_nano: start_ns,
+                        end_time_unix_nano: start_ns + 700_000_000,
+                        attributes: Vec::new(),
+                        status: Some(Status {
+                            message: String::new(),
+                            code: 1,
+                        }),
+                    },
+                ],
+            }],
+        }],
+    }
+    .encode_to_vec();
+
+    (proto_logs, proto_traces)
+}
+
+#[tokio::test]
+async fn ingests_otlp_protobuf_and_json_logs_and_tail_samples_traces() {
+    let proxy = build_in_memory_proxy(ProxyConfig {
+        reducer: ReducerConfig {
+            window_ms: 60_000,
+            ..Default::default()
+        },
+        trace_sampler: TraceSamplerConfig {
+            decision_wait_ms: 5_000,
+            slow_threshold_ms: 500,
+            healthy_sample_rate: 0.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .unwrap();
+
+    let start_ns = 1_700_000_000_000_000_000_u64;
+    let (proto_logs, proto_traces) = build_sample_otlp_protobuf_payloads(start_ns);
+
+    // 1. OTLP Logs em Protobuf binário (10 INFO repetitivos -> reduzidos a 1 novidade + 1 resumo!)
+    let log_req = Request::builder()
+        .method("POST")
+        .uri("/v1/logs")
+        .header("content-type", "application/x-protobuf")
+        .body(Body::from(proto_logs))
+        .unwrap();
+    assert_eq!(
+        proxy
+            .router()
+            .unwrap()
+            .oneshot(log_req)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // 2. OTLP Traces em Protobuf: 1 trace com erro (2 spans: raiz OK + filho ERROR) + 1 trace lento (700ms)
+    let trace_req = Request::builder()
+        .method("POST")
+        .uri("/v1/traces")
+        .header("content-type", "application/x-protobuf")
+        .body(Body::from(proto_traces))
+        .unwrap();
+    assert_eq!(
+        proxy
+            .router()
+            .unwrap()
+            .oneshot(trace_req)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // 3. OTLP Traces em JSON: 20 traces saudáveis e rápidos (20ms) da mesma operação já conhecida -> 100% descartados!
+    let healthy_spans: Vec<Value> = (1..=20_u64)
+        .map(|i| {
+            json!({
+                "traceId": format!("{i:032x}"),
+                "spanId": format!("{i:016x}"),
+                "name": "POST /pay",
+                "startTimeUnixNano": start_ns.to_string(),
+                "endTimeUnixNano": (start_ns + 20_000_000).to_string(),
+                "status": {"code": 1}
+            })
+        })
+        .collect();
+    let json_traces = json!({
+        "resourceSpans": [{
+            "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "otel-checkout"}}]},
+            "scopeSpans": [{"spans": healthy_spans}]
+        }]
+    });
+    let json_trace_resp = send(
+        &proxy,
+        "POST",
+        "/v1/traces",
+        Body::from(serde_json::to_vec(&json_traces).unwrap()),
+    )
+    .await;
+    assert_eq!(json_trace_resp.status(), StatusCode::OK);
+
+    let (log_batches, trace_batches, _) = proxy.shutdown_with_traces().await;
+    let logs = decode_batches(&log_batches);
+    let spans = decode_batches(&trace_batches);
+
+    assert_eq!(logs.len(), 2);
+    assert_eq!(spans.len(), 3);
+    assert_eq!(
+        spans
+            .iter()
+            .filter(|s| s["trace_id"] == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            .count(),
+        2
+    );
+    assert_eq!(
+        spans
+            .iter()
+            .filter(|s| s["trace_id"] == "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+            .count(),
+        1
+    );
 }

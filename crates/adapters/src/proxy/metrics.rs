@@ -26,6 +26,11 @@ pub struct ProxyMetrics {
     pub archive_s3_errors: AtomicU64,
     pub policy_reloads: AtomicU64,
     pub policy_reload_errors: AtomicU64,
+    pub otlp_logs_events: AtomicU64,
+    pub trace_spans_in: AtomicU64,
+    pub trace_spans_out: AtomicU64,
+    pub traces_kept: AtomicU64,
+    pub traces_dropped: AtomicU64,
 }
 
 /// Snapshot imutável das métricas do proxy.
@@ -51,6 +56,11 @@ pub struct MetricsSnapshot {
     pub archive_s3_errors: u64,
     pub policy_reloads: u64,
     pub policy_reload_errors: u64,
+    pub otlp_logs_events: u64,
+    pub trace_spans_in: u64,
+    pub trace_spans_out: u64,
+    pub traces_kept: u64,
+    pub traces_dropped: u64,
 }
 
 impl MetricsSnapshot {
@@ -92,6 +102,11 @@ impl ProxyMetrics {
             archive_s3_errors: self.archive_s3_errors.load(Ordering::Relaxed),
             policy_reloads: self.policy_reloads.load(Ordering::Relaxed),
             policy_reload_errors: self.policy_reload_errors.load(Ordering::Relaxed),
+            otlp_logs_events: self.otlp_logs_events.load(Ordering::Relaxed),
+            trace_spans_in: self.trace_spans_in.load(Ordering::Relaxed),
+            trace_spans_out: self.trace_spans_out.load(Ordering::Relaxed),
+            traces_kept: self.traces_kept.load(Ordering::Relaxed),
+            traces_dropped: self.traces_dropped.load(Ordering::Relaxed),
         }
     }
 
@@ -101,11 +116,14 @@ impl ProxyMetrics {
         let savings = s.estimated_savings_usd(pricing);
         let ratio = s.byte_reduction_ratio();
 
-        let mut out = String::with_capacity(3072);
+        let mut out = String::with_capacity(3584);
         for (name, help, val) in pipeline_counters(s) {
             write_counter(&mut out, name, help, val);
         }
         for (name, help, val) in archive_and_policy_counters(s) {
+            write_counter(&mut out, name, help, val);
+        }
+        for (name, help, val) in otlp_and_trace_counters(s) {
             write_counter(&mut out, name, help, val);
         }
 
@@ -234,6 +252,36 @@ const fn archive_and_policy_counters(s: MetricsSnapshot) -> [(&'static str, &'st
             "siftlog_policy_reload_errors_total",
             "Total de tentativas de hot-reload rejeitadas (politica anterior mantida).",
             s.policy_reload_errors,
+        ),
+    ]
+}
+
+const fn otlp_and_trace_counters(s: MetricsSnapshot) -> [(&'static str, &'static str, u64); 5] {
+    [
+        (
+            "siftlog_otlp_logs_events_total",
+            "Total de eventos de log ingeridos no formato OpenTelemetry OTLP (Protobuf ou JSON).",
+            s.otlp_logs_events,
+        ),
+        (
+            "siftlog_trace_spans_in_total",
+            "Total de spans OTLP recebidos pelo Tail-Based Sampler.",
+            s.trace_spans_in,
+        ),
+        (
+            "siftlog_trace_spans_out_total",
+            "Total de spans emitidos ao upstream de traces apos Tail-Based Sampling.",
+            s.trace_spans_out,
+        ),
+        (
+            "siftlog_traces_kept_total",
+            "Total de traces completos retidos pelo Tail-Based Sampler (erros, lentos, novidade, amostra).",
+            s.traces_kept,
+        ),
+        (
+            "siftlog_traces_dropped_total",
+            "Total de traces saudaveis e rapidos descartados pelo Tail-Based Sampler.",
+            s.traces_dropped,
         ),
     ]
 }

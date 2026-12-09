@@ -167,6 +167,33 @@ pub(crate) struct S3ArchiveArgs {
 }
 
 #[derive(Debug, Args)]
+pub(crate) struct TraceArgs {
+    /// URL HTTP de destino para spans dos traces retidos pelo *Tail-Based Sampler* (`/v1/traces`).
+    #[arg(id = "trace_upstream", long = "trace-upstream")]
+    pub upstream: Option<String>,
+    /// Janela de espera em segundos para acumular spans antes da decisão de *Tail-Based Sampling*.
+    #[arg(id = "trace_wait_secs", long = "trace-wait-secs", default_value_t = 5)]
+    pub wait_secs: u64,
+    /// Duração mínima em ms acima da qual 100% do trace é retido (mesmo sem erro).
+    #[arg(id = "trace_slow_ms", long = "trace-slow-ms", default_value_t = 500)]
+    pub slow_ms: u64,
+    /// Taxa determinística de retenção (0.0 a 1.0) para traces saudáveis e rápidos.
+    #[arg(
+        id = "trace_sample_rate",
+        long = "trace-sample-rate",
+        default_value_t = 0.05
+    )]
+    pub sample_rate: f64,
+    /// Limite rígido de traces em buffer simultaneamente (proteção anti-OOM).
+    #[arg(
+        id = "trace_max_buffered",
+        long = "trace-max-buffered",
+        default_value_t = 4_096
+    )]
+    pub max_buffered: usize,
+}
+
+#[derive(Debug, Args)]
 pub(crate) struct FilterArgs {
     /// Arquivo NDJSON de entrada (se omitido, lê de stdin).
     pub file: Option<PathBuf>,
@@ -237,6 +264,8 @@ pub(crate) struct ProxyArgs {
     pub archive: ArchiveRetentionArgs,
     #[command(flatten)]
     pub s3: S3ArchiveArgs,
+    #[command(flatten)]
+    pub trace: TraceArgs,
     /// Perfil tarifário usado no cálculo da métrica `siftlog_estimated_savings_usd`.
     #[arg(long, value_enum, default_value_t = VendorArg::Datadog)]
     pub vendor: VendorArg,
@@ -319,5 +348,17 @@ fn main() -> Result<()> {
         Command::Filter(args) => handlers::run_filter(&args),
         Command::Proxy(args) => handlers::run_proxy(&args),
         Command::Replay(args) => handlers::run_replay(&args),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory as _;
+
+    use super::Cli;
+
+    #[test]
+    fn cli_command_definitions_have_no_flag_or_id_conflicts() {
+        Cli::command().debug_assert();
     }
 }

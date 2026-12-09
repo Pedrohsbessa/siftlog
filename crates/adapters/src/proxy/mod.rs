@@ -4,6 +4,7 @@ pub mod auth;
 pub mod http;
 pub mod metrics;
 pub mod pipeline;
+pub mod traces;
 
 use std::io;
 use std::net::SocketAddr;
@@ -16,6 +17,7 @@ use siftlog_core::policy::PolicySet;
 use siftlog_core::ports::{SpikeAlert, SystemClock};
 use siftlog_core::pricing::{PricingProfile, Vendor};
 use siftlog_core::reducer::{LogReducer, ReducerConfig, ReducerError};
+use siftlog_core::trace::{TraceSampler, TraceSamplerConfig, TraceSamplerError};
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -33,6 +35,7 @@ use crate::proxy::pipeline::{
     AlertTarget, ForwardTarget, ForwarderConfig, PolicyReloader, UpstreamFormat,
     run_alert_dispatcher, run_archive_worker, run_forwarder, run_reducer_actor, run_s3_uploader,
 };
+use crate::proxy::traces::run_trace_actor;
 
 pub const DEFAULT_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 
@@ -40,6 +43,8 @@ pub const DEFAULT_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 pub enum ProxyError {
     #[error(transparent)]
     Reducer(#[from] ReducerError),
+    #[error(transparent)]
+    TraceSampler(#[from] TraceSamplerError),
     #[error(transparent)]
     Archive(#[from] ArchiveError),
     #[error(transparent)]
@@ -66,6 +71,10 @@ pub struct ProxyConfig {
     pub pricing: PricingProfile,
     pub drop_attributes: Vec<String>,
     pub upstream_url: Option<String>,
+    /// URL HTTP opcional de destino para spans dos traces retidos pelo *Tail-Based Sampler*.
+    pub trace_upstream_url: Option<String>,
+    /// Configuração do *Tail-Based Sampler* para `/v1/traces` (OTLP Protobuf e JSON).
+    pub trace_sampler: TraceSamplerConfig,
     pub upstream_format: UpstreamFormat,
     /// Autenticação opcional enviada nas chamadas HTTP ao upstream (`DD-API-KEY`, `Bearer` ou custom).
     pub upstream_auth: Option<UpstreamAuth>,
@@ -96,6 +105,8 @@ impl Default for ProxyConfig {
             pricing: PricingProfile::for_vendor(Vendor::Datadog),
             drop_attributes: Vec::new(),
             upstream_url: None,
+            trace_upstream_url: None,
+            trace_sampler: TraceSamplerConfig::default(),
             upstream_format: UpstreamFormat::Ndjson,
             upstream_auth: None,
             upstream_gzip: false,
@@ -123,6 +134,8 @@ pub struct RunningProxy {
     server_task: JoinHandle<Result<(), io::Error>>,
     actor_task: JoinHandle<()>,
     forwarder_task: JoinHandle<()>,
+    trace_actor_task: JoinHandle<()>,
+    trace_forwarder_task: JoinHandle<()>,
     archive_task: Option<JoinHandle<()>>,
     s3_task: Option<JoinHandle<()>>,
     alert_task: JoinHandle<()>,
@@ -152,6 +165,8 @@ impl RunningProxy {
         let server_res = self.server_task.await;
         let _ = self.actor_task.await;
         let _ = self.forwarder_task.await;
+        let _ = self.trace_actor_task.await;
+        let _ = self.trace_forwarder_task.await;
         if let Some(archive_task) = self.archive_task {
             let _ = archive_task.await;
         }
@@ -175,9 +190,12 @@ pub struct InMemoryProxy {
     metrics: Arc<ProxyMetrics>,
     reloader: PolicyReloader,
     delivered_batches: Arc<Mutex<Vec<Vec<u8>>>>,
+    delivered_trace_batches: Arc<Mutex<Vec<Vec<u8>>>>,
     alerts: Arc<Mutex<Vec<SpikeAlert>>>,
     actor_task: JoinHandle<()>,
     forwarder_task: JoinHandle<()>,
+    trace_actor_task: JoinHandle<()>,
+    trace_forwarder_task: JoinHandle<()>,
     archive_task: Option<JoinHandle<()>>,
     s3_task: Option<JoinHandle<()>>,
     alert_task: JoinHandle<()>,
@@ -198,12 +216,20 @@ impl InMemoryProxy {
     }
 
     /// Fecha o canal de ingestão (drop do `Router`), drena Actor + `flush_all()` + Forwarder
-    /// e retorna os batches entregues ao upstream e os alertas disparados.
-    pub async fn shutdown(mut self) -> (Vec<Vec<u8>>, Vec<SpikeAlert>) {
-        // Dropar o `Router` fecha o `ingest_tx`, iniciando o shutdown ordenado em cascata!
+    /// e retorna os batches de logs entregues ao upstream e os alertas disparados.
+    pub async fn shutdown(self) -> (Vec<Vec<u8>>, Vec<SpikeAlert>) {
+        let (logs, _traces, alerts) = self.shutdown_with_traces().await;
+        (logs, alerts)
+    }
+
+    /// Shutdown completo retornando `(log_batches, trace_batches, alerts)` para testes OTLP E2E.
+    pub async fn shutdown_with_traces(mut self) -> (Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<SpikeAlert>) {
+        // Dropar o `Router` fecha `ingest_tx` e `trace_tx`, iniciando o shutdown ordenado em cascata!
         self.router.take();
         let _ = self.actor_task.await;
         let _ = self.forwarder_task.await;
+        let _ = self.trace_actor_task.await;
+        let _ = self.trace_forwarder_task.await;
         if let Some(archive_task) = self.archive_task {
             let _ = archive_task.await;
         }
@@ -217,8 +243,13 @@ impl InMemoryProxy {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default();
+        let trace_batches = self
+            .delivered_trace_batches
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
         let alerts = self.alerts.lock().map(|g| g.clone()).unwrap_or_default();
-        (batches, alerts)
+        (batches, trace_batches, alerts)
     }
 }
 
@@ -228,6 +259,8 @@ struct SpawnedPipeline {
     reloader: PolicyReloader,
     actor_task: JoinHandle<()>,
     forwarder_task: JoinHandle<()>,
+    trace_actor_task: JoinHandle<()>,
+    trace_forwarder_task: JoinHandle<()>,
     archive_task: Option<JoinHandle<()>>,
     s3_task: Option<JoinHandle<()>>,
     alert_task: JoinHandle<()>,
@@ -236,6 +269,7 @@ struct SpawnedPipeline {
 fn spawn_pipeline(
     config: ProxyConfig,
     forward_target: ForwardTarget,
+    trace_forward_target: ForwardTarget,
     alert_target: AlertTarget,
 ) -> Result<SpawnedPipeline, ProxyError> {
     if config.queue_capacity == 0 {
@@ -257,30 +291,28 @@ fn spawn_pipeline(
     let (alert_tx, alert_rx) = mpsc::channel(64);
     let reloader = PolicyReloader::new(config.policy_path, control_tx, Arc::clone(&metrics));
 
-    let (s3_tx, s3_task) = match config.s3_archive {
-        Some(s3_cfg) => {
-            let uploader = S3Uploader::new(s3_cfg)?;
-            let (tx, rx) = mpsc::channel(32);
-            let handle = tokio::spawn(run_s3_uploader(uploader, rx, Arc::clone(&metrics)));
-            (Some(tx), Some(handle))
-        }
-        None => (None, None),
-    };
-
-    let (archive_tx, archive_task) = match config.archive {
-        Some(archive_cfg) => {
-            let recorder = FlightRecorder::open(archive_cfg)?;
-            let (tx, rx) = mpsc::channel(config.queue_capacity.saturating_mul(8));
-            let archive_metrics = Arc::clone(&metrics);
-            let handle = tokio::task::spawn_blocking(move || {
-                run_archive_worker(recorder, rx, s3_tx.as_ref(), &archive_metrics);
-            });
-            (Some(tx), Some(handle))
-        }
-        None => (None, None),
-    };
-
+    let (archive_tx, archive_task, s3_task) = spawn_archive_tasks(
+        config.archive,
+        config.s3_archive,
+        config.queue_capacity,
+        &metrics,
+    )?;
+    let (trace_tx, trace_actor_task, trace_forwarder_task) = spawn_trace_tasks(
+        config.trace_sampler,
+        config.queue_capacity,
+        ForwarderConfig {
+            target: trace_forward_target,
+            upstream_format: UpstreamFormat::Ndjson,
+            upstream_auth: config.upstream_auth.clone(),
+            upstream_gzip: config.upstream_gzip,
+            batch_max_records: config.batch_max_records,
+            batch_flush_interval: config.batch_flush_interval,
+            request_timeout: Duration::from_secs(5),
+        },
+        &metrics,
+    )?;
     let alert_task = tokio::spawn(run_alert_dispatcher(alert_target, alert_rx));
+
     let forwarder_task = tokio::spawn(run_forwarder(
         ForwarderConfig {
             target: forward_target,
@@ -310,6 +342,7 @@ fn spawn_pipeline(
     let router = build_router(
         HttpState {
             ingest_tx,
+            trace_tx,
             reloader: reloader.clone(),
             queue_capacity: config.queue_capacity,
             max_line_bytes: config.max_line_bytes,
@@ -327,20 +360,97 @@ fn spawn_pipeline(
         reloader,
         actor_task,
         forwarder_task,
+        trace_actor_task,
+        trace_forwarder_task,
         archive_task,
         s3_task,
         alert_task,
     })
 }
 
+type ArchiveTasks = (
+    Option<mpsc::Sender<crate::proxy::pipeline::ArchiveItem>>,
+    Option<JoinHandle<()>>,
+    Option<JoinHandle<()>>,
+);
+
+fn spawn_archive_tasks(
+    archive: Option<ArchiveConfig>,
+    s3_archive: Option<S3ArchiveConfig>,
+    queue_capacity: usize,
+    metrics: &Arc<ProxyMetrics>,
+) -> Result<ArchiveTasks, ProxyError> {
+    let (s3_tx, s3_task) = match s3_archive {
+        Some(s3_cfg) => {
+            let uploader = S3Uploader::new(s3_cfg)?;
+            let (tx, rx) = mpsc::channel(32);
+            let handle = tokio::spawn(run_s3_uploader(uploader, rx, Arc::clone(metrics)));
+            (Some(tx), Some(handle))
+        }
+        None => (None, None),
+    };
+
+    let (archive_tx, archive_task) = match archive {
+        Some(archive_cfg) => {
+            let recorder = FlightRecorder::open(archive_cfg)?;
+            let (tx, rx) = mpsc::channel(queue_capacity.saturating_mul(8));
+            let archive_metrics = Arc::clone(metrics);
+            let handle = tokio::task::spawn_blocking(move || {
+                run_archive_worker(recorder, rx, s3_tx.as_ref(), &archive_metrics);
+            });
+            (Some(tx), Some(handle))
+        }
+        None => (None, None),
+    };
+
+    Ok((archive_tx, archive_task, s3_task))
+}
+
+type TraceTasks = (
+    mpsc::Sender<crate::proxy::traces::SpanBatch>,
+    JoinHandle<()>,
+    JoinHandle<()>,
+);
+
+fn spawn_trace_tasks(
+    sampler_cfg: TraceSamplerConfig,
+    queue_capacity: usize,
+    forwarder_cfg: ForwarderConfig,
+    metrics: &Arc<ProxyMetrics>,
+) -> Result<TraceTasks, ProxyError> {
+    let trace_sampler = TraceSampler::new(sampler_cfg, SystemClock)?;
+    let (trace_tx, trace_rx) = mpsc::channel(queue_capacity);
+    let (trace_outbound_tx, trace_outbound_rx) = mpsc::channel(queue_capacity.saturating_mul(4));
+    let trace_forwarder_task = tokio::spawn(run_forwarder(
+        forwarder_cfg,
+        trace_outbound_rx,
+        Arc::clone(metrics),
+    ));
+    let trace_flush_interval = Duration::from_millis(
+        u64::try_from(sampler_cfg.decision_wait_ms)
+            .unwrap_or(1_000)
+            .clamp(100, 1_000),
+    );
+    let trace_actor_task = tokio::spawn(run_trace_actor(
+        trace_sampler,
+        trace_flush_interval,
+        trace_rx,
+        trace_outbound_tx,
+        Arc::clone(metrics),
+    ));
+    Ok((trace_tx, trace_actor_task, trace_forwarder_task))
+}
+
 /// Constrói o proxy completo em memória (mesmo Router, Actor e Forwarder, sem bind TCP).
 pub fn build_in_memory_proxy(config: ProxyConfig) -> Result<InMemoryProxy, ProxyError> {
     let delivered_batches = Arc::new(Mutex::new(Vec::new()));
+    let delivered_trace_batches = Arc::new(Mutex::new(Vec::new()));
     let alerts = Arc::new(Mutex::new(Vec::new()));
 
     let pipeline = spawn_pipeline(
         config,
         ForwardTarget::Memory(Arc::clone(&delivered_batches)),
+        ForwardTarget::Memory(Arc::clone(&delivered_trace_batches)),
         AlertTarget::Memory(Arc::clone(&alerts)),
     )?;
 
@@ -349,19 +459,26 @@ pub fn build_in_memory_proxy(config: ProxyConfig) -> Result<InMemoryProxy, Proxy
         metrics: pipeline.metrics,
         reloader: pipeline.reloader,
         delivered_batches,
+        delivered_trace_batches,
         alerts,
         actor_task: pipeline.actor_task,
         forwarder_task: pipeline.forwarder_task,
+        trace_actor_task: pipeline.trace_actor_task,
+        trace_forwarder_task: pipeline.trace_forwarder_task,
         archive_task: pipeline.archive_task,
         s3_task: pipeline.s3_task,
         alert_task: pipeline.alert_task,
     })
 }
 
-/// Sobe o proxy HTTP assíncrono completo em TCP (Axum + Reducer Actor + Forwarder + Alertas).
+/// Sobe o proxy HTTP assíncrono completo em TCP (Axum + Reducer Actor + Trace Actor + Forwarder + Alertas).
 pub async fn start_proxy(config: ProxyConfig) -> Result<RunningProxy, ProxyError> {
     let bind_addr = config.bind_addr;
     let forward_target = match config.upstream_url.clone() {
+        Some(url) => ForwardTarget::Http(url),
+        None => ForwardTarget::Discard,
+    };
+    let trace_forward_target = match config.trace_upstream_url.clone() {
         Some(url) => ForwardTarget::Http(url),
         None => ForwardTarget::Discard,
     };
@@ -370,7 +487,7 @@ pub async fn start_proxy(config: ProxyConfig) -> Result<RunningProxy, ProxyError
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
 
-    let pipeline = spawn_pipeline(config, forward_target, alert_target)?;
+    let pipeline = spawn_pipeline(config, forward_target, trace_forward_target, alert_target)?;
     let shutdown = CancellationToken::new();
 
     let server_shutdown = shutdown.clone();
@@ -391,6 +508,8 @@ pub async fn start_proxy(config: ProxyConfig) -> Result<RunningProxy, ProxyError
         server_task,
         actor_task: pipeline.actor_task,
         forwarder_task: pipeline.forwarder_task,
+        trace_actor_task: pipeline.trace_actor_task,
+        trace_forwarder_task: pipeline.trace_forwarder_task,
         archive_task: pipeline.archive_task,
         s3_task: pipeline.s3_task,
         alert_task: pipeline.alert_task,

@@ -45,6 +45,10 @@ SIFTLOG_S3_SECRET_KEY="miniopass" \
   --listen 127.0.0.1:8080 \
   --upstream https://http-intake.logs.datadoghq.com/api/v2/logs \
   --upstream-gzip \
+  --trace-upstream http://127.0.0.1:4318/v1/traces \
+  --trace-wait-secs 5 \
+  --trace-slow-ms 500 \
+  --trace-sample-rate 0.05 \
   --window-secs 60 \
   --config ./siftlog.example.toml \
   --drop-attr kubernetes \
@@ -68,6 +72,6 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
-# Laboratório E2E completo em Docker (24 cenários: segurança, gzip/zip-bomb, políticas TOML + hot-reload, 50k logs, caos, 429, retenção, SIGTERM, replay e S3/MinIO)
+# Laboratório E2E completo em Docker (26 cenários: segurança, gzip/zip-bomb, políticas TOML + hot-reload, OTLP Protobuf/JSON + Tail-Based Sampling, 50k logs, caos, 429, retenção, SIGTERM, replay e S3/MinIO)
 ./e2e/run-e2e.sh
 ```
