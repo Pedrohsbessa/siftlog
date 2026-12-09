@@ -1,6 +1,7 @@
 use std::fmt::Write as _;
 
 use serde::Serialize;
+use siftlog_adapters::archive::ReplayOutcome;
 use siftlog_adapters::filter::FilterOutcome;
 use siftlog_core::analyzer::{
     AttributeFinding, CostSummary, FinOpsReport, RecommendedAction, ServiceBreakdown,
@@ -226,6 +227,18 @@ pub fn render_filter_summary(
         elapsed_ms,
     );
 
+    if let Some(arch) = outcome.archive_stats {
+        let _ = writeln!(
+            out,
+            "  Flight Recorder    : {} eventos em {} segmentos | {} -> {} (-{:.1}% Gzip)",
+            format_u64(arch.events_archived),
+            arch.segments_written,
+            format_bytes(arch.raw_bytes),
+            format_bytes(arch.compressed_bytes),
+            arch.compression_savings_pct(),
+        );
+    }
+
     if !alerts.is_empty() {
         let _ = writeln!(out);
         let _ = writeln!(out, "Alertas de Spike Circuit Breaker ({}):", alerts.len());
@@ -248,6 +261,44 @@ pub fn render_filter_summary(
         }
     }
 
+    out
+}
+
+/// Renderiza o resumo de consulta/reidratação do comando `siftlog replay` para `stderr`.
+pub fn render_replay_summary(
+    outcome: &ReplayOutcome,
+    target_label: &str,
+    elapsed_ms: f64,
+) -> String {
+    let mut out = String::with_capacity(512);
+    let _ = writeln!(
+        out,
+        "=========================================================================="
+    );
+    let _ = writeln!(
+        out,
+        "  siftlog replay — Recuperação Lossless (Flight Recorder)"
+    );
+    let _ = writeln!(
+        out,
+        "=========================================================================="
+    );
+    let _ = writeln!(
+        out,
+        "  Segmentos : {} total | {} lidos | {} podados por zone-map (0 bytes descomprimidos)",
+        outcome.segments_total, outcome.segments_scanned, outcome.segments_pruned,
+    );
+    let _ = writeln!(
+        out,
+        "  Eventos   : {} inspecionados -> {} recuperados ({})",
+        format_u64(outcome.events_scanned),
+        format_u64(outcome.events_matched),
+        format_bytes(outcome.bytes_emitted),
+    );
+    let _ = writeln!(
+        out,
+        "  Destino   : {target_label}  |  Tempo: {elapsed_ms:.1} ms"
+    );
     out
 }
 
