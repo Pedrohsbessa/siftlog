@@ -1,0 +1,395 @@
+use std::collections::HashSet;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde::Serialize;
+use siftlog_core::model::LogEvent;
+use siftlog_core::ports::{AggregatedSummary, AlertNotifier, SpikeAlert, SpikeReason, SystemClock};
+use siftlog_core::reducer::{EventDecision, LogReducer, ReducerStats};
+use tokio::sync::mpsc;
+use tokio::time::MissedTickBehavior;
+
+use crate::proxy::metrics::ProxyMetrics;
+
+/// Formato de serialização usado pelo Forwarder ao enviar micro-batches ao upstream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UpstreamFormat {
+    #[default]
+    Ndjson,
+    JsonArray,
+}
+
+/// Registro já validado pelo handler HTTP e encaminhado ao Reducer Actor.
+#[derive(Debug)]
+pub(crate) struct IncomingRecord {
+    pub raw_json: Vec<u8>,
+    pub map: serde_json::Map<String, serde_json::Value>,
+    pub event: LogEvent,
+}
+
+pub(crate) type IngestBatch = Vec<IncomingRecord>;
+pub(crate) type OutboundLine = Vec<u8>;
+
+/// Destino do Forwarder: HTTP real (`reqwest`), descarte local ou coletor em memória para testes.
+#[derive(Debug, Clone)]
+pub(crate) enum ForwardTarget {
+    Http(String),
+    Discard,
+    Memory(Arc<Mutex<Vec<Vec<u8>>>>),
+}
+
+/// Destino do despachante de alertas: stderr + webhook opcional ou coletor em memória para testes.
+#[derive(Debug, Clone)]
+pub(crate) enum AlertTarget {
+    StderrAndWebhook(Option<String>),
+    Memory(Arc<Mutex<Vec<SpikeAlert>>>),
+}
+
+/// Configuração de envio do Forwarder HTTP.
+#[derive(Debug, Clone)]
+pub(crate) struct ForwarderConfig {
+    pub target: ForwardTarget,
+    pub upstream_format: UpstreamFormat,
+    pub batch_max_records: usize,
+    pub batch_flush_interval: Duration,
+    pub request_timeout: Duration,
+}
+
+#[derive(Serialize)]
+struct SummaryPayload<'a> {
+    siftlog_summary: bool,
+    timestamp: i64,
+    service: &'a str,
+    level: &'static str,
+    template: &'a str,
+    count: u64,
+    original_bytes: u64,
+    first_seen_ms: i64,
+    last_seen_ms: i64,
+    sample_message: &'a str,
+}
+
+#[derive(Serialize)]
+struct WebhookPayload<'a> {
+    text: String,
+    service: &'a str,
+    severity: &'static str,
+    template: &'a str,
+    count_in_bucket: u64,
+    baseline_ewma: f64,
+    triggered_at_ms: i64,
+}
+
+struct ChannelNotifier {
+    tx: mpsc::Sender<SpikeAlert>,
+}
+
+impl AlertNotifier for ChannelNotifier {
+    fn notify(&mut self, alert: SpikeAlert) {
+        // Nunca bloqueia o data plane se o webhook estiver lento.
+        let _ = self.tx.try_send(alert);
+    }
+}
+
+/// Actor dono exclusivo do `LogReducer<SystemClock>` (zero `Mutex` no hot path).
+/// Drena toda a fila e executa `flush_all()` automaticamente quando os senders HTTP são dropados.
+pub(crate) async fn run_reducer_actor(
+    mut reducer: LogReducer<SystemClock>,
+    drop_attributes: Vec<String>,
+    flush_interval: Duration,
+    mut ingest_rx: mpsc::Receiver<IngestBatch>,
+    outbound_tx: mpsc::Sender<OutboundLine>,
+    alert_tx: mpsc::Sender<SpikeAlert>,
+    metrics: Arc<ProxyMetrics>,
+) {
+    let drop_set: HashSet<&str> = drop_attributes.iter().map(String::as_str).collect();
+    let mut notifier = ChannelNotifier { tx: alert_tx };
+
+    let mut ticker = tokio::time::interval(flush_interval);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    // Consome o tick imediato inicial.
+    ticker.tick().await;
+
+    loop {
+        tokio::select! {
+            maybe_batch = ingest_rx.recv() => {
+                let Some(batch) = maybe_batch else {
+                    break;
+                };
+                for record in batch {
+                    process_incoming_record(
+                        &mut reducer,
+                        record,
+                        &drop_set,
+                        &mut notifier,
+                        &outbound_tx,
+                        &metrics,
+                    ).await;
+                }
+                sync_reducer_metrics(reducer.stats(), &metrics);
+            }
+            _ = ticker.tick() => {
+                let summaries = reducer.flush_expired();
+                emit_summaries(&summaries, &outbound_tx, &metrics).await;
+                sync_reducer_metrics(reducer.stats(), &metrics);
+            }
+        }
+    }
+
+    // Graceful shutdown: drena todas as janelas abertas antes de fechar `outbound_tx`.
+    let remaining = reducer.flush_all();
+    emit_summaries(&remaining, &outbound_tx, &metrics).await;
+    sync_reducer_metrics(reducer.stats(), &metrics);
+}
+
+async fn process_incoming_record(
+    reducer: &mut LogReducer<SystemClock>,
+    mut record: IncomingRecord,
+    drop_set: &HashSet<&str>,
+    notifier: &mut ChannelNotifier,
+    outbound_tx: &mpsc::Sender<OutboundLine>,
+    metrics: &ProxyMetrics,
+) {
+    let (decision, flushed) = reducer.process(&record.event, notifier);
+    emit_summaries(&flushed, outbound_tx, metrics).await;
+
+    if matches!(decision, EventDecision::PassThrough { .. }) {
+        let encoded = if drop_set.is_empty() {
+            record.raw_json
+        } else {
+            for key in drop_set {
+                record.map.remove(*key);
+            }
+            serde_json::to_vec(&record.map).unwrap_or(record.raw_json)
+        };
+        let byte_len = (encoded.len() + 1) as u64;
+        metrics.output_records.fetch_add(1, Ordering::Relaxed);
+        metrics.output_bytes.fetch_add(byte_len, Ordering::Relaxed);
+        let _ = outbound_tx.send(encoded).await;
+    }
+}
+
+async fn emit_summaries(
+    summaries: &[AggregatedSummary],
+    outbound_tx: &mpsc::Sender<OutboundLine>,
+    metrics: &ProxyMetrics,
+) {
+    for summary in summaries {
+        let payload = SummaryPayload {
+            siftlog_summary: true,
+            timestamp: summary.last_seen_ms,
+            service: &summary.service,
+            level: summary.severity.as_str(),
+            template: &summary.template,
+            count: summary.count,
+            original_bytes: summary.total_bytes,
+            first_seen_ms: summary.first_seen_ms,
+            last_seen_ms: summary.last_seen_ms,
+            sample_message: &summary.sample_message,
+        };
+        if let Ok(encoded) = serde_json::to_vec(&payload) {
+            let byte_len = (encoded.len() + 1) as u64;
+            metrics.output_records.fetch_add(1, Ordering::Relaxed);
+            metrics.output_bytes.fetch_add(byte_len, Ordering::Relaxed);
+            let _ = outbound_tx.send(encoded).await;
+        }
+    }
+}
+
+fn sync_reducer_metrics(stats: &ReducerStats, metrics: &ProxyMetrics) {
+    metrics
+        .input_events
+        .store(stats.input_events, Ordering::Relaxed);
+    metrics
+        .input_bytes
+        .store(stats.input_bytes, Ordering::Relaxed);
+    metrics
+        .aggregated_events
+        .store(stats.aggregated_events, Ordering::Relaxed);
+    metrics
+        .emitted_summaries
+        .store(stats.emitted_summaries, Ordering::Relaxed);
+    metrics
+        .dropped_by_spike
+        .store(stats.dropped_by_spike, Ordering::Relaxed);
+    metrics
+        .spike_alerts
+        .store(stats.spike_alerts, Ordering::Relaxed);
+}
+
+/// Task responsável por agrupar linhas filtradas em micro-batches e enviá-las ao upstream HTTP.
+pub(crate) async fn run_forwarder(
+    config: ForwarderConfig,
+    mut outbound_rx: mpsc::Receiver<OutboundLine>,
+    metrics: Arc<ProxyMetrics>,
+) {
+    let client = reqwest::Client::builder()
+        .timeout(config.request_timeout)
+        .build()
+        .ok();
+
+    let mut buffer: Vec<OutboundLine> = Vec::with_capacity(config.batch_max_records);
+    let mut ticker = tokio::time::interval(config.batch_flush_interval);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    ticker.tick().await;
+
+    loop {
+        tokio::select! {
+            maybe_line = outbound_rx.recv() => {
+                let Some(line) = maybe_line else {
+                    break;
+                };
+                buffer.push(line);
+                if buffer.len() >= config.batch_max_records {
+                    flush_upstream(&config, client.as_ref(), &mut buffer, &metrics).await;
+                }
+            }
+            _ = ticker.tick() => {
+                if !buffer.is_empty() {
+                    flush_upstream(&config, client.as_ref(), &mut buffer, &metrics).await;
+                }
+            }
+        }
+    }
+
+    if !buffer.is_empty() {
+        flush_upstream(&config, client.as_ref(), &mut buffer, &metrics).await;
+    }
+}
+
+async fn flush_upstream(
+    config: &ForwarderConfig,
+    client: Option<&reqwest::Client>,
+    buffer: &mut Vec<OutboundLine>,
+    metrics: &ProxyMetrics,
+) {
+    let (body, content_type) = encode_batch(buffer, config.upstream_format);
+    buffer.clear();
+
+    let url = match &config.target {
+        ForwardTarget::Discard => return,
+        ForwardTarget::Memory(store) => {
+            if let Ok(mut guard) = store.lock() {
+                guard.push(body);
+            }
+            return;
+        }
+        ForwardTarget::Http(url) => url.as_str(),
+    };
+
+    let Some(http) = client else {
+        metrics.upstream_errors.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+
+    // Retry curto para falhas transitórias sem travar o pipeline.
+    let backoffs = [Duration::from_millis(50), Duration::from_millis(150)];
+    for attempt in 0..=backoffs.len() {
+        let resp = http
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(body.clone())
+            .send()
+            .await;
+
+        match resp {
+            Ok(r) if r.status().is_success() => return,
+            Ok(r) if r.status().is_client_error() => {
+                metrics.upstream_errors.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            Ok(_) | Err(_) => {
+                if let Some(&delay) = backoffs.get(attempt) {
+                    tokio::time::sleep(delay).await;
+                } else {
+                    metrics.upstream_errors.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+}
+
+fn encode_batch(lines: &[OutboundLine], format: UpstreamFormat) -> (Vec<u8>, &'static str) {
+    let approx_len: usize = lines.iter().map(|l| l.len() + 2).sum();
+    match format {
+        UpstreamFormat::Ndjson => {
+            let mut out = Vec::with_capacity(approx_len);
+            for line in lines {
+                out.extend_from_slice(line);
+                out.push(b'\n');
+            }
+            (out, "application/x-ndjson")
+        }
+        UpstreamFormat::JsonArray => {
+            let mut out = Vec::with_capacity(approx_len + 2);
+            out.push(b'[');
+            for (idx, line) in lines.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                out.extend_from_slice(line);
+            }
+            out.push(b']');
+            (out, "application/json")
+        }
+    }
+}
+
+/// Task dedicada ao envio assíncrono de alertas de spike (stderr/webhook ou coletor em memória).
+pub(crate) async fn run_alert_dispatcher(
+    target: AlertTarget,
+    mut alert_rx: mpsc::Receiver<SpikeAlert>,
+) {
+    let webhook_url = match &target {
+        AlertTarget::StderrAndWebhook(url) => url.clone(),
+        AlertTarget::Memory(_) => None,
+    };
+
+    let client = if webhook_url.is_some() {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .ok()
+    } else {
+        None
+    };
+
+    while let Some(alert) = alert_rx.recv().await {
+        if let AlertTarget::Memory(store) = &target {
+            if let Ok(mut guard) = store.lock() {
+                guard.push(alert);
+            }
+            continue;
+        }
+
+        let reason = match alert.reason {
+            SpikeReason::HardCapExceeded { cap } => format!("hard_cap>{cap}"),
+            SpikeReason::AnomalyMultiplier { multiplier } => {
+                format!("ewma>{multiplier:.1}x (base={:.1})", alert.baseline_ewma)
+            }
+        };
+        let text = format!(
+            "[siftlog SPIKE] service={} severity={} count={} ({}) template={}",
+            alert.service,
+            alert.severity.as_str(),
+            alert.count_in_bucket,
+            reason,
+            alert.template,
+        );
+        eprintln!("{text}");
+
+        if let (Some(url), Some(http)) = (webhook_url.as_deref(), client.as_ref()) {
+            let payload = WebhookPayload {
+                text,
+                service: &alert.service,
+                severity: alert.severity.as_str(),
+                template: &alert.template,
+                count_in_bucket: alert.count_in_bucket,
+                baseline_ewma: alert.baseline_ewma,
+                triggered_at_ms: alert.triggered_at_ms,
+            };
+            let _ = http.post(url).json(&payload).send().await;
+        }
+    }
+}

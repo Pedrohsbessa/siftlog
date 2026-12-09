@@ -1,0 +1,205 @@
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use siftlog_core::pricing::PricingProfile;
+
+/// Métricas operacionais e `FinOps` lock-free compartilhadas entre handlers HTTP, Actor e Forwarder.
+#[derive(Debug, Default)]
+pub struct ProxyMetrics {
+    pub input_events: AtomicU64,
+    pub input_bytes: AtomicU64,
+    pub output_records: AtomicU64,
+    pub output_bytes: AtomicU64,
+    pub aggregated_events: AtomicU64,
+    pub emitted_summaries: AtomicU64,
+    pub dropped_by_spike: AtomicU64,
+    pub spike_alerts: AtomicU64,
+    pub malformed_lines: AtomicU64,
+    pub backpressure_rejections: AtomicU64,
+    pub upstream_errors: AtomicU64,
+}
+
+/// Snapshot imutável das métricas do proxy.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MetricsSnapshot {
+    pub input_events: u64,
+    pub input_bytes: u64,
+    pub output_records: u64,
+    pub output_bytes: u64,
+    pub aggregated_events: u64,
+    pub emitted_summaries: u64,
+    pub dropped_by_spike: u64,
+    pub spike_alerts: u64,
+    pub malformed_lines: u64,
+    pub backpressure_rejections: u64,
+    pub upstream_errors: u64,
+}
+
+impl MetricsSnapshot {
+    pub fn estimated_savings_usd(&self, pricing: &PricingProfile) -> f64 {
+        let before = pricing.estimate_usd(self.input_bytes, self.input_events);
+        let after = pricing.estimate_usd(self.output_bytes, self.output_records);
+        (before - after).max(0.0)
+    }
+
+    pub fn byte_reduction_ratio(&self) -> f64 {
+        if self.input_bytes == 0 {
+            0.0
+        } else {
+            (self.input_bytes.saturating_sub(self.output_bytes) as f64) / (self.input_bytes as f64)
+        }
+    }
+}
+
+impl ProxyMetrics {
+    pub fn snapshot(&self) -> MetricsSnapshot {
+        MetricsSnapshot {
+            input_events: self.input_events.load(Ordering::Relaxed),
+            input_bytes: self.input_bytes.load(Ordering::Relaxed),
+            output_records: self.output_records.load(Ordering::Relaxed),
+            output_bytes: self.output_bytes.load(Ordering::Relaxed),
+            aggregated_events: self.aggregated_events.load(Ordering::Relaxed),
+            emitted_summaries: self.emitted_summaries.load(Ordering::Relaxed),
+            dropped_by_spike: self.dropped_by_spike.load(Ordering::Relaxed),
+            spike_alerts: self.spike_alerts.load(Ordering::Relaxed),
+            malformed_lines: self.malformed_lines.load(Ordering::Relaxed),
+            backpressure_rejections: self.backpressure_rejections.load(Ordering::Relaxed),
+            upstream_errors: self.upstream_errors.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Exporta métricas no formato texto Prometheus (`text/plain; version=0.0.4`).
+    pub fn render_prometheus(&self, pricing: &PricingProfile) -> String {
+        let s = self.snapshot();
+        let savings = s.estimated_savings_usd(pricing);
+        let ratio = s.byte_reduction_ratio();
+
+        let mut out = String::with_capacity(1536);
+        write_counter(
+            &mut out,
+            "siftlog_input_events_total",
+            "Total de eventos de log recebidos pelo proxy.",
+            s.input_events,
+        );
+        write_counter(
+            &mut out,
+            "siftlog_input_bytes_total",
+            "Total de bytes de log recebidos pelo proxy.",
+            s.input_bytes,
+        );
+        write_counter(
+            &mut out,
+            "siftlog_output_records_total",
+            "Total de registros emitidos ao upstream (pass-through + resumos).",
+            s.output_records,
+        );
+        write_counter(
+            &mut out,
+            "siftlog_output_bytes_total",
+            "Total de bytes emitidos ao upstream apos reducao.",
+            s.output_bytes,
+        );
+        write_counter(
+            &mut out,
+            "siftlog_aggregated_events_total",
+            "Total de eventos repetitivos absorvidos por agregacao temporal.",
+            s.aggregated_events,
+        );
+        write_counter(
+            &mut out,
+            "siftlog_emitted_summaries_total",
+            "Total de eventos resumo emitidos ao fechar janelas.",
+            s.emitted_summaries,
+        );
+        write_counter(
+            &mut out,
+            "siftlog_dropped_by_spike_total",
+            "Total de eventos descartados pela amostragem logaritmica em spikes.",
+            s.dropped_by_spike,
+        );
+        write_counter(
+            &mut out,
+            "siftlog_spike_alerts_total",
+            "Total de alertas emitidos pelo Spike Circuit Breaker.",
+            s.spike_alerts,
+        );
+        write_counter(
+            &mut out,
+            "siftlog_malformed_lines_total",
+            "Total de linhas ou payloads JSON malformados rejeitados.",
+            s.malformed_lines,
+        );
+        write_counter(
+            &mut out,
+            "siftlog_backpressure_rejections_total",
+            "Total de lotes rejeitados com HTTP 429 por fila cheia.",
+            s.backpressure_rejections,
+        );
+        write_counter(
+            &mut out,
+            "siftlog_upstream_errors_total",
+            "Total de falhas ao encaminhar micro-batches ao backend upstream.",
+            s.upstream_errors,
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP siftlog_estimated_savings_usd Economia estimada acumulada em USD ({}).",
+            pricing.label
+        );
+        let _ = writeln!(out, "# TYPE siftlog_estimated_savings_usd gauge");
+        let _ = writeln!(out, "siftlog_estimated_savings_usd {savings:.6}");
+
+        let _ = writeln!(
+            out,
+            "# HELP siftlog_byte_reduction_ratio Fracao de bytes reduzidos (0.0 a 1.0)."
+        );
+        let _ = writeln!(out, "# TYPE siftlog_byte_reduction_ratio gauge");
+        let _ = writeln!(out, "siftlog_byte_reduction_ratio {ratio:.4}");
+
+        out
+    }
+}
+
+fn write_counter(out: &mut String, name: &str, help: &str, value: u64) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} counter");
+    let _ = writeln!(out, "{name} {value}");
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use siftlog_core::pricing::Vendor;
+
+    use super::*;
+
+    #[test]
+    fn renders_prometheus_metrics_with_savings_and_reduction_ratio() {
+        let metrics = ProxyMetrics::default();
+        metrics.input_events.store(100_000, Ordering::Relaxed);
+        metrics.input_bytes.store(1_000_000_000, Ordering::Relaxed);
+        metrics.output_records.store(10_000, Ordering::Relaxed);
+        metrics.output_bytes.store(100_000_000, Ordering::Relaxed);
+        metrics.aggregated_events.store(89_900, Ordering::Relaxed);
+        metrics.emitted_summaries.store(100, Ordering::Relaxed);
+        metrics.dropped_by_spike.store(100, Ordering::Relaxed);
+        metrics.spike_alerts.store(2, Ordering::Relaxed);
+        metrics.backpressure_rejections.store(3, Ordering::Relaxed);
+        metrics.upstream_errors.store(1, Ordering::Relaxed);
+
+        let snap = metrics.snapshot();
+        assert_eq!(snap.input_events, 100_000);
+        assert_eq!(snap.backpressure_rejections, 3);
+
+        let text = metrics.render_prometheus(&PricingProfile::for_vendor(Vendor::CloudWatch));
+        assert!(text.contains("# TYPE siftlog_input_events_total counter"));
+        assert!(text.contains("siftlog_input_events_total 100000"));
+        assert!(text.contains("siftlog_output_records_total 10000"));
+        assert!(text.contains("siftlog_backpressure_rejections_total 3"));
+        assert!(text.contains("siftlog_upstream_errors_total 1"));
+        assert!(text.contains("siftlog_estimated_savings_usd 0.450000"));
+        assert!(text.contains("siftlog_byte_reduction_ratio 0.9000"));
+    }
+}

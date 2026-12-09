@@ -1,0 +1,290 @@
+//! Proxy HTTP assíncrono com Actor Pattern, *backpressure* limitado e `/metrics` Prometheus.
+
+pub mod http;
+pub mod metrics;
+pub mod pipeline;
+
+use std::io;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Router;
+use siftlog_core::ports::{SpikeAlert, SystemClock};
+use siftlog_core::pricing::{PricingProfile, Vendor};
+use siftlog_core::reducer::{LogReducer, ReducerConfig, ReducerError};
+use thiserror::Error;
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+use crate::ndjson::DEFAULT_MAX_LINE_BYTES;
+use crate::proxy::http::{HttpState, build_router};
+use crate::proxy::metrics::{MetricsSnapshot, ProxyMetrics};
+use crate::proxy::pipeline::{
+    AlertTarget, ForwardTarget, ForwarderConfig, UpstreamFormat, run_alert_dispatcher,
+    run_forwarder, run_reducer_actor,
+};
+
+pub const DEFAULT_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Error)]
+pub enum ProxyError {
+    #[error(transparent)]
+    Reducer(#[from] ReducerError),
+    #[error("erro ao vincular endereço TCP: {0}")]
+    Bind(#[from] io::Error),
+    #[error("queue_capacity deve ser >= 1")]
+    InvalidQueueCapacity,
+    #[error("max_body_bytes deve ser >= 256, recebido {0}")]
+    InvalidMaxBodyBytes(usize),
+}
+
+/// Configuração completa do servidor proxy `siftlog`.
+#[derive(Debug, Clone)]
+pub struct ProxyConfig {
+    pub bind_addr: SocketAddr,
+    pub reducer: ReducerConfig,
+    pub pricing: PricingProfile,
+    pub drop_attributes: Vec<String>,
+    pub upstream_url: Option<String>,
+    pub upstream_format: UpstreamFormat,
+    pub webhook_url: Option<String>,
+    pub queue_capacity: usize,
+    pub max_body_bytes: usize,
+    pub max_line_bytes: usize,
+    pub flush_interval: Duration,
+    pub batch_max_records: usize,
+    pub batch_flush_interval: Duration,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 8080)),
+            reducer: ReducerConfig::default(),
+            pricing: PricingProfile::for_vendor(Vendor::Datadog),
+            drop_attributes: Vec::new(),
+            upstream_url: None,
+            upstream_format: UpstreamFormat::Ndjson,
+            webhook_url: None,
+            queue_capacity: 256,
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            max_line_bytes: DEFAULT_MAX_LINE_BYTES,
+            flush_interval: Duration::from_secs(5),
+            batch_max_records: 200,
+            batch_flush_interval: Duration::from_millis(500),
+        }
+    }
+}
+
+/// Handle do proxy em execução com acesso a endereço real, métricas e shutdown coordenado.
+#[derive(Debug)]
+pub struct RunningProxy {
+    local_addr: SocketAddr,
+    metrics: Arc<ProxyMetrics>,
+    shutdown: CancellationToken,
+    server_task: JoinHandle<Result<(), io::Error>>,
+    actor_task: JoinHandle<()>,
+    forwarder_task: JoinHandle<()>,
+    alert_task: JoinHandle<()>,
+}
+
+impl RunningProxy {
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn metrics(&self) -> &ProxyMetrics {
+        &self.metrics
+    }
+
+    pub fn shutdown_token(&self) -> CancellationToken {
+        self.shutdown.clone()
+    }
+
+    /// Inicia desligamento ordenado: fecha HTTP -> drena Actor + `flush_all()` -> drena Forwarder.
+    /// Retorna o snapshot final de métricas já após o flush completo.
+    pub async fn shutdown(self) -> Result<MetricsSnapshot, io::Error> {
+        self.shutdown.cancel();
+        let server_res = self.server_task.await;
+        let _ = self.actor_task.await;
+        let _ = self.forwarder_task.await;
+        let _ = self.alert_task.await;
+        let snapshot = self.metrics.snapshot();
+        match server_res {
+            Ok(Ok(())) => Ok(snapshot),
+            Ok(Err(err)) => Err(err),
+            Err(join_err) => Err(io::Error::other(join_err.to_string())),
+        }
+    }
+}
+
+/// Proxy completo executando 100% em processo (sem socket TCP) para testes E2E determinísticos.
+#[derive(Debug)]
+pub struct InMemoryProxy {
+    router: Option<Router>,
+    metrics: Arc<ProxyMetrics>,
+    delivered_batches: Arc<Mutex<Vec<Vec<u8>>>>,
+    alerts: Arc<Mutex<Vec<SpikeAlert>>>,
+    actor_task: JoinHandle<()>,
+    forwarder_task: JoinHandle<()>,
+    alert_task: JoinHandle<()>,
+}
+
+impl InMemoryProxy {
+    /// Clona o `Router` Axum real para envio de requisições via `tower::ServiceExt::oneshot`.
+    pub fn router(&self) -> Option<Router> {
+        self.router.clone()
+    }
+
+    pub fn metrics(&self) -> &ProxyMetrics {
+        &self.metrics
+    }
+
+    /// Fecha o canal de ingestão (drop do `Router`), drena Actor + `flush_all()` + Forwarder
+    /// e retorna os batches entregues ao upstream e os alertas disparados.
+    pub async fn shutdown(mut self) -> (Vec<Vec<u8>>, Vec<SpikeAlert>) {
+        // Dropar o `Router` fecha o `ingest_tx`, iniciando o shutdown ordenado em cascata!
+        self.router.take();
+        let _ = self.actor_task.await;
+        let _ = self.forwarder_task.await;
+        let _ = self.alert_task.await;
+
+        let batches = self
+            .delivered_batches
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let alerts = self.alerts.lock().map(|g| g.clone()).unwrap_or_default();
+        (batches, alerts)
+    }
+}
+
+struct SpawnedPipeline {
+    router: Router,
+    metrics: Arc<ProxyMetrics>,
+    actor_task: JoinHandle<()>,
+    forwarder_task: JoinHandle<()>,
+    alert_task: JoinHandle<()>,
+}
+
+fn spawn_pipeline(
+    config: ProxyConfig,
+    forward_target: ForwardTarget,
+    alert_target: AlertTarget,
+) -> Result<SpawnedPipeline, ProxyError> {
+    if config.queue_capacity == 0 {
+        return Err(ProxyError::InvalidQueueCapacity);
+    }
+    if config.max_body_bytes < 256 {
+        return Err(ProxyError::InvalidMaxBodyBytes(config.max_body_bytes));
+    }
+
+    let reducer = LogReducer::new(config.reducer, SystemClock)?;
+    let metrics = Arc::new(ProxyMetrics::default());
+
+    let (ingest_tx, ingest_rx) = mpsc::channel(config.queue_capacity);
+    let (outbound_tx, outbound_rx) = mpsc::channel(config.queue_capacity.saturating_mul(4));
+    let (alert_tx, alert_rx) = mpsc::channel(64);
+
+    let alert_task = tokio::spawn(run_alert_dispatcher(alert_target, alert_rx));
+    let forwarder_task = tokio::spawn(run_forwarder(
+        ForwarderConfig {
+            target: forward_target,
+            upstream_format: config.upstream_format,
+            batch_max_records: config.batch_max_records,
+            batch_flush_interval: config.batch_flush_interval,
+            request_timeout: Duration::from_secs(5),
+        },
+        outbound_rx,
+        Arc::clone(&metrics),
+    ));
+    let actor_task = tokio::spawn(run_reducer_actor(
+        reducer,
+        config.drop_attributes,
+        config.flush_interval,
+        ingest_rx,
+        outbound_tx,
+        alert_tx,
+        Arc::clone(&metrics),
+    ));
+
+    let router = build_router(
+        HttpState {
+            ingest_tx,
+            queue_capacity: config.queue_capacity,
+            max_line_bytes: config.max_line_bytes,
+            metrics: Arc::clone(&metrics),
+            pricing: Arc::new(config.pricing),
+        },
+        config.max_body_bytes,
+    );
+
+    Ok(SpawnedPipeline {
+        router,
+        metrics,
+        actor_task,
+        forwarder_task,
+        alert_task,
+    })
+}
+
+/// Constrói o proxy completo em memória (mesmo Router, Actor e Forwarder, sem bind TCP).
+pub fn build_in_memory_proxy(config: ProxyConfig) -> Result<InMemoryProxy, ProxyError> {
+    let delivered_batches = Arc::new(Mutex::new(Vec::new()));
+    let alerts = Arc::new(Mutex::new(Vec::new()));
+
+    let pipeline = spawn_pipeline(
+        config,
+        ForwardTarget::Memory(Arc::clone(&delivered_batches)),
+        AlertTarget::Memory(Arc::clone(&alerts)),
+    )?;
+
+    Ok(InMemoryProxy {
+        router: Some(pipeline.router),
+        metrics: pipeline.metrics,
+        delivered_batches,
+        alerts,
+        actor_task: pipeline.actor_task,
+        forwarder_task: pipeline.forwarder_task,
+        alert_task: pipeline.alert_task,
+    })
+}
+
+/// Sobe o proxy HTTP assíncrono completo em TCP (Axum + Reducer Actor + Forwarder + Alertas).
+pub async fn start_proxy(config: ProxyConfig) -> Result<RunningProxy, ProxyError> {
+    let bind_addr = config.bind_addr;
+    let forward_target = match config.upstream_url.clone() {
+        Some(url) => ForwardTarget::Http(url),
+        None => ForwardTarget::Discard,
+    };
+    let alert_target = AlertTarget::StderrAndWebhook(config.webhook_url.clone());
+
+    let listener = TcpListener::bind(bind_addr).await?;
+    let local_addr = listener.local_addr()?;
+
+    let pipeline = spawn_pipeline(config, forward_target, alert_target)?;
+    let shutdown = CancellationToken::new();
+
+    let server_shutdown = shutdown.clone();
+    let router = pipeline.router;
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                server_shutdown.cancelled().await;
+            })
+            .await
+    });
+
+    Ok(RunningProxy {
+        local_addr,
+        metrics: pipeline.metrics,
+        shutdown,
+        server_task,
+        actor_task: pipeline.actor_task,
+        forwarder_task: pipeline.forwarder_task,
+        alert_task: pipeline.alert_task,
+    })
+}

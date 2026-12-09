@@ -1,0 +1,194 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Request, Response, StatusCode};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use siftlog_adapters::proxy::pipeline::UpstreamFormat;
+use siftlog_adapters::proxy::{InMemoryProxy, ProxyConfig, build_in_memory_proxy};
+use siftlog_core::pricing::{PricingProfile, Vendor};
+use siftlog_core::reducer::ReducerConfig;
+use siftlog_core::spike::SpikeConfig;
+use tower::ServiceExt;
+
+async fn send(proxy: &InMemoryProxy, method: &str, uri: &str, body: Body) -> Response<Body> {
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .body(body)
+        .unwrap();
+    proxy.router().unwrap().oneshot(req).await.unwrap()
+}
+
+fn decode_batches(batches: &[Vec<u8>]) -> Vec<Value> {
+    let mut items = Vec::new();
+    for raw in batches {
+        let text = String::from_utf8_lossy(raw);
+        let trimmed = text.trim();
+        if trimmed.starts_with('[') {
+            if let Value::Array(arr) = serde_json::from_str::<Value>(trimmed).unwrap() {
+                items.extend(arr);
+            }
+        } else {
+            for line in trimmed.lines() {
+                if !line.trim().is_empty() {
+                    items.push(serde_json::from_str(line).unwrap());
+                }
+            }
+        }
+    }
+    items
+}
+
+#[tokio::test]
+async fn forwards_reduced_ndjson_and_datadog_array_and_flushes_on_graceful_shutdown() {
+    let proxy = build_in_memory_proxy(ProxyConfig {
+        reducer: ReducerConfig {
+            window_ms: 60_000,
+            ..Default::default()
+        },
+        pricing: PricingProfile::for_vendor(Vendor::Datadog),
+        drop_attributes: vec!["docker_labels".to_owned()],
+        upstream_format: UpstreamFormat::Ndjson,
+        batch_flush_interval: Duration::from_millis(50),
+        ..Default::default()
+    })
+    .unwrap();
+
+    // 1. Healthcheck responde 200 OK
+    assert_eq!(
+        send(&proxy, "GET", "/healthz", Body::empty())
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    // 2. Envia 50 logs INFO repetitivos como JSON Array (formato Datadog /api/v2/logs)
+    let datadog_batch: Vec<Value> = (0..50)
+        .map(|i| {
+            json!({
+                "service": "saker-e2e-api",
+                "level": "INFO",
+                "message": format!("GET /api/health status=200 latency={i}ms"),
+                "docker_labels": { "huge": "metadata" }
+            })
+        })
+        .collect();
+    let dd_resp = send(
+        &proxy,
+        "POST",
+        "/api/v2/logs",
+        Body::from(serde_json::to_vec(&datadog_batch).unwrap()),
+    )
+    .await;
+    assert_eq!(dd_resp.status(), StatusCode::ACCEPTED);
+
+    // 3. Envia 3 logs ERROR como NDJSON para /v1/logs
+    let ndjson_body = (0..3)
+        .map(|i| {
+            json!({
+                "service": "saker-grpc",
+                "level": "ERROR",
+                "message": format!("gRPC call failed attempt={i}"),
+                "docker_labels": { "strip": "me" }
+            })
+            .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let ndjson_resp = send(&proxy, "POST", "/v1/logs", Body::from(ndjson_body)).await;
+    assert_eq!(ndjson_resp.status(), StatusCode::ACCEPTED);
+
+    // Aguarda actor processar os lotes e valida /metrics antes do shutdown
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let metrics_resp = send(&proxy, "GET", "/metrics", Body::empty()).await;
+    assert_eq!(metrics_resp.status(), StatusCode::OK);
+    let prom_bytes = metrics_resp.into_body().collect().await.unwrap().to_bytes();
+    let prom = String::from_utf8(prom_bytes.to_vec()).unwrap();
+    assert!(prom.contains("siftlog_input_events_total 53"));
+    assert!(prom.contains("siftlog_aggregated_events_total 49"));
+
+    // 4. Graceful shutdown drena a janela ativa e entrega o resumo final ao sink!
+    let (batches, alerts) = proxy.shutdown().await;
+    assert_eq!(alerts.len(), 0);
+
+    let items = decode_batches(&batches);
+    // 1 novidade INFO + 3 ERROR + 1 resumo agregado (count=49) = 5 registros!
+    assert_eq!(items.len(), 5);
+    assert!(items.iter().all(|v| v.get("docker_labels").is_none()));
+    assert_eq!(items.iter().filter(|v| v["level"] == "ERROR").count(), 3);
+
+    let summary = items
+        .iter()
+        .find(|v| v.get("siftlog_summary") == Some(&Value::Bool(true)))
+        .expect("resumo agregado deve ser emitido no shutdown");
+    assert_eq!(summary["count"], 49);
+    assert_eq!(summary["service"], "saker-e2e-api");
+}
+
+#[tokio::test]
+async fn rejects_oversized_body_with_413_and_invalid_json_with_400() {
+    let proxy = build_in_memory_proxy(ProxyConfig {
+        max_body_bytes: 512,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let oversized = send(&proxy, "POST", "/v1/logs", Body::from("a".repeat(2048))).await;
+    assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    let invalid = send(&proxy, "POST", "/v1/logs", Body::from("{not valid json")).await;
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(proxy.metrics().snapshot().malformed_lines, 1);
+
+    let _ = proxy.shutdown().await;
+}
+
+#[tokio::test]
+async fn contains_error_flood_and_emits_single_spike_alert_in_json_array_mode() {
+    let proxy = build_in_memory_proxy(ProxyConfig {
+        reducer: ReducerConfig {
+            spike: SpikeConfig {
+                bucket_ms: 10_000,
+                hard_cap_per_bucket: 5,
+                alert_cooldown_ms: 60_000,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        upstream_format: UpstreamFormat::JsonArray,
+        batch_flush_interval: Duration::from_millis(50),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let flood: Vec<Value> = (0..100)
+        .map(|i| {
+            json!({
+                "service": "payments-api",
+                "level": "ERROR",
+                "message": format!("Upstream timeout tx=550e8400-e29b-41d4-a716-{i:012x}")
+            })
+        })
+        .collect();
+
+    let resp = send(
+        &proxy,
+        "POST",
+        "/api/v2/logs",
+        Body::from(serde_json::to_vec(&flood).unwrap()),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+
+    let (batches, alerts) = proxy.shutdown().await;
+    let delivered = decode_batches(&batches);
+
+    // 5 normais + 7 potências de 2 (1, 2, 4, 8, 16, 32, 64) = 12 erros entregues, 88 descartados
+    assert_eq!(delivered.len(), 12);
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].service, "payments-api");
+    assert_eq!(alerts[0].count_in_bucket, 6);
+}

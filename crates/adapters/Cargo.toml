@@ -6,10 +6,19 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+axum.workspace = true
+bytes.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 siftlog-core.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+http-body-util = "0.1.5"
+tower = { version = "0.5.3", features = ["util"] }
 
 [lints]
 workspace = true

@@ -153,7 +153,7 @@ pub(crate) fn parse_ndjson_with_map(
     Some((map, event))
 }
 
-fn map_to_log_event(map: &serde_json::Map<String, Value>, raw_bytes: usize) -> LogEvent {
+pub(crate) fn map_to_log_event(map: &serde_json::Map<String, Value>, raw_bytes: usize) -> LogEvent {
     let message = find_string_field(map, MESSAGE_KEYS).unwrap_or_default();
     let severity = find_string_field(map, LEVEL_KEYS)
         .and_then(|lvl| Severity::parse(&lvl))
