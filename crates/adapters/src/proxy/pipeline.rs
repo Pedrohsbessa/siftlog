@@ -21,11 +21,10 @@ pub enum UpstreamFormat {
     JsonArray,
 }
 
-/// Registro já validado pelo handler HTTP e encaminhado ao Reducer Actor.
+/// Registro enxuto encaminhado ao Reducer Actor (sem reter AST `serde_json::Map` na fila).
 #[derive(Debug)]
 pub(crate) struct IncomingRecord {
     pub raw_json: Vec<u8>,
-    pub map: serde_json::Map<String, serde_json::Value>,
     pub event: LogEvent,
 }
 
@@ -173,7 +172,7 @@ pub(crate) fn run_archive_worker(
 
 async fn process_incoming_record(
     reducer: &mut LogReducer<SystemClock>,
-    mut record: IncomingRecord,
+    record: IncomingRecord,
     drop_set: &HashSet<&str>,
     notifier: &mut ChannelNotifier,
     outbound_tx: &mpsc::Sender<OutboundLine>,
@@ -186,16 +185,29 @@ async fn process_incoming_record(
         let encoded = if drop_set.is_empty() {
             record.raw_json
         } else {
-            for key in drop_set {
-                record.map.remove(*key);
-            }
-            serde_json::to_vec(&record.map).unwrap_or(record.raw_json)
+            strip_json_attributes(record.raw_json, drop_set)
         };
         let byte_len = (encoded.len() + 1) as u64;
         metrics.output_records.fetch_add(1, Ordering::Relaxed);
         metrics.output_bytes.fetch_add(byte_len, Ordering::Relaxed);
         let _ = outbound_tx.send(encoded).await;
     }
+}
+
+fn strip_json_attributes(raw_json: Vec<u8>, drop_set: &HashSet<&str>) -> Vec<u8> {
+    let Ok(serde_json::Value::Object(mut map)) = serde_json::from_slice(&raw_json) else {
+        return raw_json;
+    };
+    let mut removed = false;
+    for key in drop_set {
+        if map.remove(*key).is_some() {
+            removed = true;
+        }
+    }
+    if !removed {
+        return raw_json;
+    }
+    serde_json::to_vec(&map).unwrap_or(raw_json)
 }
 
 async fn emit_summaries(

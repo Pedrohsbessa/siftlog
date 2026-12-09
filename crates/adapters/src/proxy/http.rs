@@ -14,7 +14,7 @@ use siftlog_core::pricing::PricingProfile;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 
-use crate::ndjson::{map_to_log_event, parse_ndjson_with_map};
+use crate::ndjson::map_to_log_event_light;
 use crate::proxy::auth::{ApiKey, extract_api_key};
 use crate::proxy::metrics::ProxyMetrics;
 use crate::proxy::pipeline::{IncomingRecord, IngestBatch};
@@ -214,13 +214,15 @@ fn parse_payload(text: &str, max_line_bytes: usize) -> (IngestBatch, u64) {
             malformed += 1;
             continue;
         }
-        match parse_ndjson_with_map(line) {
-            Some((map, event)) => batch.push(IncomingRecord {
-                raw_json: line.as_bytes().to_vec(),
-                map,
-                event,
-            }),
-            None => malformed += 1,
+        match serde_json::from_str::<Value>(line) {
+            Ok(Value::Object(map)) => {
+                let event = map_to_log_event_light(&map, line.len());
+                batch.push(IncomingRecord {
+                    raw_json: line.as_bytes().to_vec(),
+                    event,
+                });
+            }
+            _ => malformed += 1,
         }
     }
     (batch, malformed)
@@ -247,12 +249,8 @@ fn parse_json_array(text: &str, max_line_bytes: usize) -> (IngestBatch, u64) {
             malformed += 1;
             continue;
         }
-        let event = map_to_log_event(&map, raw_json.len());
-        batch.push(IncomingRecord {
-            raw_json,
-            map,
-            event,
-        });
+        let event = map_to_log_event_light(&map, raw_json.len());
+        batch.push(IncomingRecord { raw_json, event });
     }
 
     (batch, malformed)

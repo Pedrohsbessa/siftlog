@@ -154,6 +154,22 @@ pub(crate) fn parse_ndjson_with_map(
 }
 
 pub(crate) fn map_to_log_event(map: &serde_json::Map<String, Value>, raw_bytes: usize) -> LogEvent {
+    map_to_log_event_impl(map, raw_bytes, true)
+}
+
+/// Versão enxuta para o hot path do proxy (não aloca `attributes`, pois `LogReducer` não usa).
+pub(crate) fn map_to_log_event_light(
+    map: &serde_json::Map<String, Value>,
+    raw_bytes: usize,
+) -> LogEvent {
+    map_to_log_event_impl(map, raw_bytes, false)
+}
+
+fn map_to_log_event_impl(
+    map: &serde_json::Map<String, Value>,
+    raw_bytes: usize,
+    measure_attributes: bool,
+) -> LogEvent {
     let message = find_string_field(map, MESSAGE_KEYS).unwrap_or_default();
     let severity = find_string_field(map, LEVEL_KEYS)
         .and_then(|lvl| Severity::parse(&lvl))
@@ -164,15 +180,17 @@ pub(crate) fn map_to_log_event(map: &serde_json::Map<String, Value>, raw_bytes: 
     let timestamp_ms = find_timestamp_ms(map);
 
     let mut attributes = Vec::new();
-    for (key, val) in map {
-        if is_core_field(key) {
-            continue;
+    if measure_attributes {
+        for (key, val) in map {
+            if is_core_field(key) {
+                continue;
+            }
+            let byte_len = key.len() + 3 + serialized_byte_len(val);
+            attributes.push(AttributeSize {
+                key: key.clone(),
+                byte_len,
+            });
         }
-        let byte_len = key.len() + 3 + serialized_byte_len(val);
-        attributes.push(AttributeSize {
-            key: key.clone(),
-            byte_len,
-        });
     }
 
     LogEvent {
